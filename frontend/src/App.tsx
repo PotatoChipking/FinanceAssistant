@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react'
 import { Routes, Route, NavLink, useLocation, Navigate } from 'react-router-dom'
-import { Moon, Sun, TrendingUp, Bot, ScrollText, Settings, List, Database, Clock, LayoutDashboard, LogOut, Github, BellRing, MoreHorizontal, Sparkles, Activity, CalendarDays, SlidersHorizontal, Trophy, Layers } from 'lucide-react'
+import { Moon, Sun, TrendingUp, Bot, ScrollText, Settings, List, Database, Clock, LayoutDashboard, LogOut, Github, BellRing, MoreHorizontal, Sparkles, Activity, CalendarDays, SlidersHorizontal, Trophy, Layers, Gavel } from 'lucide-react'
 import { useTheme } from '@/hooks/use-theme'
 import { appApi, fetchAPI, isAuthenticated, logout } from '@panwatch/api'
 import DashboardPage from '@/pages/Dashboard'
@@ -12,6 +12,7 @@ import DataSourcesPage from '@/pages/DataSources'
 import HistoryPage from '@/pages/History'
 import AnalysisDetailPage from '@/pages/AnalysisDetail'
 import PriceAlertsPage from '@/pages/PriceAlerts'
+import AuctionPlanPage from '@/pages/AuctionPlan'
 import PaperTradingPage from '@/pages/PaperTrading'
 import MarketEventsPage from '@/pages/MarketEvents'
 import SectorPoolPage from '@/pages/SectorPool'
@@ -31,6 +32,7 @@ const NAV = {
   home: { to: '/', icon: LayoutDashboard, label: '首页' },
   portfolio: { to: '/portfolio', icon: List, label: '持仓' },
   alerts: { to: '/alerts', icon: BellRing, label: '提醒' },
+  auction: { to: '/auction', icon: Gavel, label: '竞价' },
   screener: { to: '/screener', icon: SlidersHorizontal, label: '选股' },
   opportunities: { to: '/opportunities', icon: Sparkles, label: '机会' },
   events: { to: '/events', icon: CalendarDays, label: '事件' },
@@ -45,14 +47,14 @@ const NAV = {
 
 // 按使用意图分组(规则已并入设置,不再作为一级入口;回测在「策略」页内)
 const NAV_GROUPS: NavGroup[] = [
-  { label: '盯盘', items: [NAV.home, NAV.portfolio, NAV.alerts] },
+  { label: '盯盘', items: [NAV.home, NAV.portfolio, NAV.auction, NAV.alerts] },
   { label: '发现', items: [NAV.screener, NAV.opportunities, NAV.events, NAV.sectors] },
   { label: '策略', items: [NAV.strategies, NAV.paper] },
   { label: '系统', items: [NAV.agents, NAV.history, NAV.datasources, NAV.settings] },
 ]
 
 // 直达项(顶栏/底栏常驻),其余按分组收进「更多」
-const desktopPrimaryNavItems: NavItem[] = [NAV.home, NAV.portfolio, NAV.screener, NAV.events, NAV.strategies, NAV.paper]
+const desktopPrimaryNavItems: NavItem[] = [NAV.home, NAV.portfolio, NAV.auction, NAV.screener, NAV.events, NAV.strategies, NAV.paper]
 const mobilePrimaryNavItems: NavItem[] = [NAV.home, NAV.portfolio, NAV.screener, NAV.alerts]
 
 function buildMoreGroups(primary: NavItem[]): NavGroup[] {
@@ -401,6 +403,7 @@ function App() {
           <Route path="/agents" element={<AgentsPage />} />
           <Route path="/history" element={<HistoryPage />} />
           <Route path="/paper-trading" element={<PaperTradingPage />} />
+          <Route path="/auction" element={<AuctionPlanPage />} />
           <Route path="/alerts" element={<PriceAlertsPage />} />
           <Route path="/datasources" element={<DataSourcesPage />} />
           <Route path="/settings" element={<SettingsPage />} />

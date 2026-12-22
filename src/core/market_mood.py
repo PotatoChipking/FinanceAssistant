@@ -215,6 +215,7 @@ def fetch_market_activity() -> dict[str, Any]:
     return {
         "up_count": _int("上涨"),
         "down_count": _int("下跌"),
+        "flat_count": _int("平盘"),
         "limit_up_count": _int("涨停"),
         "limit_down_count": _int("跌停"),
         "activity_pct": activity,

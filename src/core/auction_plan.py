@@ -1,0 +1,603 @@
+"""竞价早盘分析：导入前一晚的票池交接包，9:26 与 10:01 两次对照预期，收盘结算。
+
+结论全部由固定规则给出；大模型只把结论写成易读文字，不可用时照常产出。
+对手盘只展示强弱：2026-12-22 回测未通过，不参与个股结论。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime
+from typing import Any, Callable
+from zoneinfo import ZoneInfo
+
+import httpx
+
+from src.core.ai_client import AIClient
+from src.core.market_mood import fetch_market_activity
+from src.core.notifier import NotifierManager
+from src.web.database import SessionLocal
+from src.web.models import AIModel, AIService, AuctionPlan, AuctionSnapshot, NotifyChannel
+
+logger = logging.getLogger(__name__)
+
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+SCHEMA = "panwatch-handoff/1"
+MAX_POOL = 15
+MINUTE_URL = "https://web.ifzq.gtimg.cn/appstock/app/minute/query"
+PHASES = {"auction": "9:26 竞价", "open30": "10:01 早盘", "close": "收盘结算"}
+READY_AT = {"auction": "0925", "open30": "1000", "close": "1500"}
+IDENTITIES = ("可试错", "风向标", "只观察")
+STRONG_GRADES = ("一字", "强于预期", "偏强")
+STRONG_RESULTS = ("维持强", "转强")
+OPS: dict[str, Callable[[float, float], bool]] = {
+    ">": lambda a, b: a > b,
+    ">=": lambda a, b: a >= b,
+    "<": lambda a, b: a < b,
+    "<=": lambda a, b: a <= b,
+}
+
+
+def now() -> datetime:
+    return datetime.now(SHANGHAI).replace(tzinfo=None)
+
+
+# ---------- 交接包 ----------
+
+
+def _number(value: Any, label: str, *, optional: bool = False) -> float | None:
+    if value is None and optional:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label}须为数字")
+    return float(value)
+
+
+def parse_handoff(text: str) -> dict:
+    """解析并校验交接包；不合格时抛 ValueError，信息可直接给用户看。"""
+    try:
+        raw = json.loads((text or "").strip())
+    except json.JSONDecodeError as exc:
+        raise ValueError("交接包不是完整的 JSON，请复制整个文件的内容") from exc
+    if not isinstance(raw, dict) or raw.get("schema") != SCHEMA:
+        raise ValueError(f"交接包格式不对，应为 {SCHEMA}")
+    try:
+        source, target = date.fromisoformat(raw["source_date"]), date.fromisoformat(raw["target_date"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("交接包缺少有效的复盘日期或目标日期") from exc
+    if target <= source:
+        raise ValueError("目标日期须晚于复盘日期")
+    pool = raw.get("pool")
+    if not isinstance(pool, list) or not 1 <= len(pool) <= MAX_POOL:
+        raise ValueError(f"票池须为 1–{MAX_POOL} 只")
+    seen: set[str] = set()
+    for item in pool:
+        if not isinstance(item, dict):
+            raise ValueError("票池里有无法识别的条目")
+        code = str(item.get("code") or "")
+        if not re.fullmatch(r"\d{6}", code):
+            raise ValueError(f"票池代码不对：{code or '空'}")
+        if code in seen:
+            raise ValueError(f"票池代码重复：{code}")
+        seen.add(code)
+        if not item.get("name") or not item.get("why") or item.get("identity") not in IDENTITIES:
+            raise ValueError(f"{code} 缺名称、理由，或身份不是 {'／'.join(IDENTITIES)}")
+        if _number(item.get("limit"), f"{code} 涨跌幅限制") not in (5, 10, 20, 30):
+            raise ValueError(f"{code} 涨跌幅限制不对")
+        band = item.get("band")
+        if band is not None:
+            if not isinstance(band, list) or len(band) != 3:
+                raise ValueError(f"{code} 竞价分档线须为 3 个数")
+            values = [_number(v, f"{code} 竞价分档线") for v in band]
+            if values != sorted(values):
+                raise ValueError(f"{code} 竞价分档线须从小到大")
+        for key in ("base", "prev_amount", "board", "opens"):
+            _number(item.get(key), f"{code} {key}", optional=True)
+    state, main = raw.get("state"), raw.get("main")
+    if not isinstance(state, dict) or not state.get("label") or not state.get("cap"):
+        raise ValueError("交接包缺少大盘开关（状态与仓位上限）")
+    if not isinstance(main, dict):
+        raise ValueError("交接包缺少主线")
+    codes = [main["etf"]["code"]] if main.get("etf") else []
+    codes += [r.get("code") for r in raw.get("rivals") or []]
+    if any(not re.fullmatch(r"\d{6}", str(c or "")) for c in codes):
+        raise ValueError("主线或对手盘的 ETF 代码不对")
+    for scenario in raw.get("scenarios") or []:
+        for w in scenario.get("when") or []:
+            if w.get("op") not in OPS:
+                raise ValueError(f"剧本「{scenario.get('name')}」的条件无法识别")
+            _number(w.get("value"), f"剧本「{scenario.get('name')}」阈值")
+    raw["rivals"] = raw.get("rivals") or []
+    raw["scenarios"] = raw.get("scenarios") or []
+    main["front"] = [c for c in main.get("front") or [] if c in seen]
+    return raw
+
+
+def remove_codes(payload: dict, codes: list[str]) -> dict:
+    drop = set(codes)
+    pool = [p for p in payload["pool"] if p["code"] not in drop]
+    if not pool:
+        raise ValueError("票池不能全部删掉")
+    main = dict(payload["main"], front=[c for c in payload["main"]["front"] if c not in drop])
+    state = dict(payload["state"], tradable=sum(p["identity"] == "可试错" for p in pool))
+    return dict(payload, pool=pool, main=main, state=state)
+
+
+# ---------- 行情 ----------
+
+
+def symbol_of(code: str) -> str:
+    if code[0] in "56" or code.startswith("9"):
+        return "sh" + code
+    return "sz" + code
+
+
+def parse_minute(payload: dict, symbol: str) -> dict:
+    """腾讯当日分钟线 → 昨收、竞价、10:00、最新价及对应累计成交额。"""
+    node = payload["data"][symbol]
+    quote = node["qt"][symbol]
+    stamp = str(quote[30])  # 报价时间 YYYYMMDDHHMMSS；9:30 前分钟线可能还停在上一交易日
+    rows = {}
+    if str(node["data"].get("date")) == stamp[:8]:
+        for line in node["data"].get("data") or []:
+            parts = line.split()
+            if len(parts) >= 4:
+                rows[parts[0]] = (float(parts[1]), float(parts[3]))
+    prev_close, opened = float(quote[4]), float(quote[5])
+    if prev_close <= 0:
+        raise ValueError("昨收无效")
+    pct = lambda price: round((price / prev_close - 1) * 100, 2)
+    first, ten = rows.get("0930"), rows.get("1000")
+    last_key = max(rows) if rows else None
+    return {
+        "date": stamp[:8],
+        "clock": last_key,
+        "prev_close": prev_close,
+        "gap": pct(opened) if opened > 0 else None,
+        "gap_amount": first[1] if first else float(quote[37]) * 10_000 if "0925" <= stamp[8:12] < "0930" else None,
+        "ten": pct(ten[0]) if ten else None,
+        "ten_price": ten[0] if ten else None,
+        "ten_amount": ten[1] if ten else None,
+        "last": pct(rows[last_key][0]) if last_key else None,
+        "last_price": rows[last_key][0] if last_key else None,
+    }
+
+
+def fetch_quotes(codes: list[str], target_date: str) -> dict[str, dict]:
+    """只取票池和对手盘 ETF；单只失败或日期不是当天就缺这一只。"""
+
+    def one(code: str) -> tuple[str, dict | None]:
+        symbol = symbol_of(code)
+        for attempt in range(2):
+            try:
+                resp = client.get(MINUTE_URL, params={"code": symbol})
+                resp.raise_for_status()
+                quote = parse_minute(resp.json(), symbol)
+                return code, quote if quote["date"] == target_date.replace("-", "") else None
+            except Exception as exc:  # noqa: BLE001 - 单只失败不影响其他票
+                if attempt:
+                    logger.warning("[竞价] %s 行情获取失败: %s", code, exc)
+                else:
+                    time.sleep(0.5)
+        return code, None
+
+    with httpx.Client(timeout=8) as client, ThreadPoolExecutor(4) as executor:
+        return {code: q for code, q in executor.map(one, dict.fromkeys(codes)) if q}
+
+
+def fetch_breadth() -> dict | None:
+    """全市场上涨占比与跌停家数；取不到返回 None，不影响个股结论。"""
+    try:
+        data = fetch_market_activity()
+        up, down, flat = data.get("up_count"), data.get("down_count"), data.get("flat_count") or 0
+        if not up or not down:
+            return None
+        return {
+            "breadth_pct": round(up / (up + down + flat) * 100, 1),
+            "limit_down": data.get("limit_down_count"),
+            "stat_date": data.get("stat_date"),
+        }
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[竞价] 全市场涨跌家数获取失败: %s", exc)
+        return None
+
+
+# ---------- 规则 ----------
+
+
+def grade(gap: float | None, band: list[float] | None, limit: float) -> str | None:
+    """竞价涨幅按同身位历史分位分五档，与复盘脚本 nextday.grade 一致。"""
+    if gap is None or not band:
+        return None
+    if gap >= limit * 0.985:
+        return "一字"
+    weak, middle, strong = band
+    if gap >= strong:
+        return "强于预期"
+    if gap >= middle:
+        return "偏强"
+    return "偏弱" if gap >= weak else "弱于预期"
+
+
+def at_limit(price: float | None, prev_close: float, limit: float) -> bool:
+    return price is not None and price >= round(prev_close * (1 + limit / 100) + 1e-9, 2) - 0.001
+
+
+def judge_ten(g: str | None, gap: float, ten: float, sealed: bool) -> str:
+    """10:00 复核：弱于预期不改判；封住或不低于竞价价为强；低于竞价价下调。"""
+    if g == "弱于预期":
+        return "放弃"
+    if g is None:
+        return "转强" if sealed or ten > gap else "转弱"
+    if g in ("一字", "强于预期"):
+        return "维持强" if sealed or (ten >= gap and g != "一字") else "下调"
+    if sealed or ten >= gap:
+        return "转强"
+    return "放弃" if g == "偏弱" else "下调"
+
+
+def advice(item: dict, phase: str, g: str | None, result: str | None, cap: str) -> str:
+    """条件式应对；只有许可内的"可试错"票才谈试错，其余一律只观察。"""
+    trial = item["identity"] == "可试错"
+    if phase == "auction":
+        if g is None:
+            return "没有分档参考，等 10:00 再看"
+        text = {
+            "一字": "买不到，不算机会",
+            "强于预期": "认可强势，不追；看 10:00 能否守住",
+            "偏强": "等 10:00，高于竞价价才算转强",
+            "偏弱": "等 10:00，低于竞价价就放弃",
+            "弱于预期": "当天放弃，反抽不改判",
+        }[g]
+        return text if trial or g in ("弱于预期", "一字") else text + "；只观察"
+    if result in STRONG_RESULTS:
+        return f"符合试错条件，仓位不超过 {cap}；涨幅 6% 以上不追" if trial else "强势得到确认，只观察"
+    if result == "放弃":
+        return "当天放弃，反抽不改判"
+    return "强势没有延续，不新开" if trial else "强势没有延续，只观察"
+
+
+def _rate(payload: dict, item: dict, g: str | None, key: str | None = None) -> dict | None:
+    cell = ((payload.get("rates") or {}).get(item.get("cls") or "") or {}).get(g or "")
+    if key and cell:
+        cell = cell.get(key)
+    return {"promote": cell["promote"], "n": cell["n"]} if cell else None
+
+
+def _spread(payload: dict, quotes: dict, key: str) -> dict | None:
+    etf, rivals = payload["main"].get("etf"), payload["rivals"]
+    if not etf or not rivals:
+        return None
+    main = (quotes.get(etf["code"]) or {}).get(key)
+    values = [quotes[r["code"]][key] for r in rivals if quotes.get(r["code"], {}).get(key) is not None]
+    if main is None or not values:
+        return None
+    rival = round(sum(values) / len(values), 2)
+    return {
+        "main_name": etf["name"],
+        "rival_name": "／".join(r["name"] for r in rivals if quotes.get(r["code"], {}).get(key) is not None),
+        "main": main,
+        "rival": rival,
+        "spread": round(main - rival, 2),
+    }
+
+
+def _pattern(spread: dict) -> str:
+    word = lambda v: "强" if v > 0.1 else "弱" if v < -0.1 else "平"
+    return f"顺{word(spread['main'])}逆{word(spread['rival'])}"
+
+
+def _spread_change(before: float, after: float) -> str:
+    if before * after < 0:
+        return "反转"
+    change = abs(after) - abs(before)
+    return "基本不变" if abs(change) < 0.1 else "扩大" if change > 0 else "收窄"
+
+
+def match_scenarios(scenarios: list[dict], facts: dict | None) -> dict:
+    """10:00 对照大盘剧本；条件里有盘中算不出的指标就不判。"""
+    if not facts:
+        return {"landed": None, "note": "全市场涨跌家数没取到，收盘再核对"}
+    names, unknown = [], False
+    for s in scenarios:
+        checks = []
+        for w in s.get("when") or []:
+            value = facts.get(w["metric"])
+            checks.append(None if value is None else OPS[w["op"]](value, w["value"]))
+        ok = any(c for c in checks) if s.get("logic") == "any" else bool(checks) and all(checks)
+        if ok:
+            names.append(s["name"])
+        elif None in checks:
+            unknown = True
+    if len(names) == 1:
+        return {"landed": names[0], "note": f"上涨占比 {facts['breadth_pct']:.0f}%"}
+    return {"landed": None, "note": "条件含收盘才有的指标，收盘再核对" if unknown else f"上涨占比 {facts['breadth_pct']:.0f}%，不在任何剧本里"}
+
+
+def analyze(payload: dict, phase: str, quotes: dict[str, dict], earlier: dict[str, dict], facts: dict | None = None) -> dict:
+    """按阶段产出逐票结论与主线、对手盘概况。earlier 为此前阶段的结果。"""
+    cap = payload["state"]["cap"]
+    rows = []
+    for item in payload["pool"]:
+        q = quotes.get(item["code"]) or {}
+        gap = q.get("gap")
+        g = grade(gap, item.get("band"), item["limit"])
+        prev_amount = item.get("prev_amount")
+        ratio = lambda amount: round(amount / prev_amount * 100, 1) if amount and prev_amount else None
+        row = {
+            "code": item["code"], "name": item["name"], "board": item.get("board"), "role": item.get("role"), "identity": item["identity"],
+            "gap": gap, "grade": g, "volume_ratio": ratio(q.get("gap_amount")),
+            "volume_note": "昨日零开板，比值天然偏高" if item.get("opens") == 0 else None,
+            "rate": _rate(payload, item, g),
+        }
+        if phase != "auction":
+            ten = q.get("ten")
+            row.update(ten=ten, ten_ratio=ratio(q.get("ten_amount")), result=None)
+            if ten is not None and gap is not None:
+                sealed = at_limit(q.get("ten_price"), q["prev_close"], item["limit"])
+                row.update(sealed=sealed, result=judge_ten(g, gap, ten, sealed), rate=_rate(payload, item, g, "ten_up" if ten >= gap else "ten_down"))
+        if phase == "close":
+            last = q.get("last")
+            row.update(
+                ret=last,
+                promoted=at_limit(q.get("last_price"), q["prev_close"], item["limit"]) if last is not None and item.get("board") else None,
+                after_ten=round(((1 + last / 100) / (1 + row["ten"] / 100) - 1) * 100, 2) if last is not None and row.get("ten") is not None else None,
+            )
+        elif gap is None or (phase == "open30" and row["result"] is None):
+            row["advice"] = "行情没取到，这只不判断"
+        else:
+            row["advice"] = advice(item, phase, g, row.get("result"), cap)
+        rows.append(row)
+    front = [r for r in rows if r["code"] in set(payload["main"]["front"]) and (r["grade"] if phase == "auction" else r.get("result"))]
+    if phase == "auction":
+        strong = [r for r in front if r["grade"] in STRONG_GRADES]
+    else:
+        strong = [r for r in front if r["result"] in STRONG_RESULTS]
+    out: dict[str, Any] = {
+        "phase": phase,
+        "rows": rows,
+        "missing": [r["name"] for r in rows if r["gap"] is None],
+        "main": {"name": payload["main"].get("name"), "strong": len(strong), "total": len(front)},
+        "rival": _spread(payload, quotes, {"auction": "gap", "open30": "ten", "close": "last"}[phase]),
+    }
+    before = (earlier.get("auction") or {}).get("main") or {}
+    if phase == "open30" and before.get("total"):
+        out["main"]["before"] = before["strong"]
+    if out["rival"]:
+        out["rival"]["pattern"] = _pattern(out["rival"])
+        prior = _spread(payload, quotes, "gap")
+        if phase == "open30" and prior:
+            out["rival"].update(before=prior["spread"], change=_spread_change(prior["spread"], out["rival"]["spread"]))
+    if phase == "open30":
+        out["market"] = facts
+        out["scenario"] = match_scenarios(payload["scenarios"], facts)
+    return out
+
+
+def signed(value: float | None) -> str:
+    return "--" if value is None else f"{value:+.1f}%"
+
+
+def compose_message(payload: dict, result: dict) -> tuple[str, str]:
+    """推送文案：先主线，再对手盘，再逐票应对。"""
+    phase, state, main, rival = result["phase"], payload["state"], result["main"], result["rival"]
+    title = f"{PHASES[phase]}｜{payload['target_date'][5:]}"
+    lines = [f"{state['label']}，仓位 {state['cap']}，可试错 {state.get('tradable', 0)} 只"]
+    if main["name"] and main["total"]:
+        word = "偏强以上" if phase == "auction" else "强势延续"
+        text = f"主线{main['name']}：前排 {main['total']} 只里 {main['strong']} 只{word}"
+        if main.get("before") is not None:
+            text += f"（竞价时 {main['before']} 只）"
+        lines.append(text)
+    if rival:
+        text = f"对手盘：{rival['main_name']} {rival['main']:+.2f}%，{rival['rival_name']} {rival['rival']:+.2f}%，{rival['pattern']}"
+        if rival.get("change"):
+            text += f"，差距{rival['change']}（{rival['before']:+.2f} → {rival['spread']:+.2f} 个百分点）"
+        lines.append(text + "（仅供参考，不影响个股结论）")
+    if result.get("scenario"):
+        s = result["scenario"]
+        lines.append(f"大盘剧本：{'暂落在「' + s['landed'] + '」，' if s['landed'] else ''}{s['note']}")
+    groups: dict[str, list[str]] = {}
+    for r in result["rows"]:
+        if phase == "close":
+            mark = "，晋级" if r["promoted"] else ""
+            groups.setdefault("逐票结果", []).append(f"{r['name']} 竞价{r['grade'] or '无分档'} → 收盘 {signed(r['ret'])}{mark}")
+            continue
+        now_text = signed(r["gap"]) if phase == "auction" else f"{signed(r['gap'])} → {signed(r.get('ten'))}"
+        label = (r["grade"] or "无分档") if phase == "auction" else (r.get("result") or "未判断")
+        groups.setdefault(r["advice"], []).append(f"{r['name']} {now_text}（{label}）")
+    for head, items in groups.items():
+        lines += ["", f"{head}：", *[f"- {x}" for x in items]]
+    if phase != "close":
+        lines += ["", "竞价分档为样本内统计，竞价量未校准；仅为条件式提示，不构成买卖建议。"]
+    return title, "\n".join(lines)
+
+
+# ---------- 存取与执行 ----------
+
+
+def snapshots_of(db, plan_id: int) -> dict[str, AuctionSnapshot]:
+    return {s.phase: s for s in db.query(AuctionSnapshot).filter(AuctionSnapshot.plan_id == plan_id).all()}
+
+
+def save_plan(text: str, drop: list[str], *, current: datetime | None = None) -> dict:
+    """保存即锁定。当天 9:25 之后才导入的标为补录，不计入统计；已开始分析的不能再改。"""
+    payload = parse_handoff(text)
+    if drop:
+        payload = remove_codes(payload, drop)
+    current = current or now()
+    late = current >= datetime.fromisoformat(payload["target_date"] + "T09:25:00")
+    db = SessionLocal()
+    try:
+        plan = db.query(AuctionPlan).filter(AuctionPlan.target_date == payload["target_date"]).first()
+        if plan and snapshots_of(db, plan.id):
+            raise ValueError(f"{payload['target_date']} 的票池已经开始分析，不能再改")
+        if not plan:
+            plan = AuctionPlan(target_date=payload["target_date"])
+            db.add(plan)
+        plan.source_date, plan.payload, plan.late, plan.locked_at = payload["source_date"], payload, late, current
+        db.commit()
+        return serialize_plan(plan, {})
+    finally:
+        db.close()
+
+
+def serialize_plan(plan: AuctionPlan, snaps: dict[str, AuctionSnapshot]) -> dict:
+    return {
+        "id": plan.id, "target_date": plan.target_date, "source_date": plan.source_date, "late": bool(plan.late),
+        "locked_at": plan.locked_at.isoformat(timespec="seconds") if plan.locked_at else None, "payload": plan.payload,
+        "snapshots": {
+            k: {"taken_at": s.taken_at.isoformat(timespec="seconds"), "result": s.result, "message": s.message, "ai_text": s.ai_text or "",
+                "notified": bool(s.notified), "notify_error": s.notify_error or ""}
+            for k, s in snaps.items()
+        },
+    }
+
+
+async def ai_comment(message: str) -> str:
+    """让默认模型把规则结论写成两三句话；没有模型、超时或出错都返回空。"""
+    db = SessionLocal()
+    try:
+        model = db.query(AIModel).filter(AIModel.is_default.is_(True)).first() or db.query(AIModel).first()
+        service = db.query(AIService).filter(AIService.id == model.service_id).first() if model else None
+        if not service or not service.api_key:
+            return ""
+        config = (service.base_url, service.api_key, model.model)
+    finally:
+        db.close()
+    prompt = (
+        "你把一份已经算好的盘中结论改写成两到三句口语化中文，帮读者一眼看懂重点。"
+        "只能复述给出的结论，不得新增数字、判断、预测或买卖建议，不得改变任何一只票的结论。不用列表，不超过 120 字。"
+    )
+    try:
+        text = await asyncio.wait_for(AIClient(*config).chat(prompt, message, temperature=0.2), timeout=25)
+        return (text or "").strip()[:300]
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[竞价] AI 解读失败，仅推送规则结论: %s", type(exc).__name__)
+        return ""
+
+
+async def push(title: str, content: str) -> tuple[bool, str]:
+    db = SessionLocal()
+    try:
+        channels = db.query(NotifyChannel).filter(NotifyChannel.enabled.is_(True), NotifyChannel.is_default.is_(True)).all()
+        targets = [(c.type, c.config or {}) for c in channels]
+    finally:
+        db.close()
+    if not targets:
+        return False, "没有启用默认通知渠道"
+    notifier = NotifierManager()
+    for kind, config in targets:
+        notifier.add_channel(kind, config)
+    result = await notifier.notify_with_result(title, content)
+    return bool(result.get("success")), str(result.get("error") or "")
+
+
+def quote_codes(payload: dict) -> list[str]:
+    etf = payload["main"].get("etf")
+    return [p["code"] for p in payload["pool"]] + ([etf["code"]] if etf else []) + [r["code"] for r in payload["rivals"]]
+
+
+def _complete(payload: dict, phase: str, quotes: dict) -> bool:
+    key = {"auction": "gap", "open30": "ten", "close": "last"}[phase]
+    ready = [p for p in payload["pool"] if (quotes.get(p["code"]) or {}).get(key) is not None]
+    if phase == "close":
+        ready = [p for p in ready if (quotes[p["code"]]["clock"] or "") >= "1500"]
+    return len(ready) == len(payload["pool"])
+
+
+_LOCK = asyncio.Lock()
+
+
+async def run_phase(phase: str, *, target_date: str | None = None, notify: bool = True, final: bool = True) -> dict:
+    """执行一个阶段。同一阶段只存一次；final=False 时行情不齐就先不存，留给下一分钟重试。"""
+    if phase not in PHASES:
+        raise ValueError("阶段不对")
+    current = now()
+    day = target_date or current.date().isoformat()
+    if day > current.date().isoformat() or (day == current.date().isoformat() and current.strftime("%H%M") < READY_AT[phase]):
+        raise ValueError(f"还没到{PHASES[phase]}的时间")
+    async with _LOCK:
+        db = SessionLocal()
+        try:
+            plan = db.query(AuctionPlan).filter(AuctionPlan.target_date == day).first()
+            if not plan:
+                return {"status": "no_plan", "note": f"{day} 没有导入票池"}
+            snaps = snapshots_of(db, plan.id)
+            if phase in snaps:
+                return {"status": "exists", "note": f"{PHASES[phase]}已经做过"}
+            plan_id, payload = plan.id, plan.payload
+            earlier = {k: s.result for k, s in snaps.items()}
+        finally:
+            db.close()
+        quotes = await asyncio.to_thread(fetch_quotes, quote_codes(payload), day)
+        if not _complete(payload, phase, quotes) and not final:
+            return {"status": "waiting", "note": "行情还不齐，稍后重试"}
+        if not any(quotes.get(p["code"]) for p in payload["pool"]):
+            return {"status": "no_data", "note": f"没有取到 {day} 的行情，可能休市或接口不可用"}
+        # 全市场家数是实时口径，只在 10:00 附近取，补跑时不拿晚些时候的数据冒充
+        live = day == current.date().isoformat() and "1000" <= current.strftime("%H%M") <= "1010"
+        facts = await asyncio.to_thread(fetch_breadth) if phase == "open30" and live else None
+        result = analyze(payload, phase, quotes, earlier, facts)
+        title, message = compose_message(payload, result)
+        comment = await ai_comment(message) if phase != "close" else ""
+        db = SessionLocal()
+        try:
+            snap = AuctionSnapshot(plan_id=plan_id, phase=phase, taken_at=current, result=result, message=message, ai_text=comment)
+            db.add(snap)
+            db.commit()
+            if notify:
+                ok, error = await push(title, f"{comment}\n\n{message}" if comment else message)
+                snap.notified, snap.notify_error = ok, error
+                db.commit()
+        finally:
+            db.close()
+    return {"status": "ok", "note": f"{PHASES[phase]}完成"}
+
+
+def stats() -> dict:
+    """前推累计：竞价分档、10:00 复核、对手盘。补录的票池不计。"""
+    db = SessionLocal()
+    try:
+        plans = {p.id: p for p in db.query(AuctionPlan).filter(AuctionPlan.late.is_(False)).all()}
+        closes = [s.result for s in db.query(AuctionSnapshot).filter(AuctionSnapshot.phase == "close").all() if s.plan_id in plans]
+        others = {(s.plan_id, s.phase): s.result for s in db.query(AuctionSnapshot).all() if s.plan_id in plans}
+    finally:
+        db.close()
+    rows = [r for c in closes for r in c["rows"] if r.get("ret") is not None]
+
+    def table(key: str, order: tuple[str, ...]) -> list[dict]:
+        out = []
+        for name in order:
+            group = [r for r in rows if r.get(key) == name]
+            promoted = [r["promoted"] for r in group if r["promoted"] is not None]
+            after = [r["after_ten"] for r in group if r.get("after_ten") is not None]
+            if group:
+                out.append({
+                    "name": name, "n": len(group), "promoted": sum(promoted), "promote_n": len(promoted),
+                    "mean": round(sum(r["ret"] for r in group) / len(group), 2),
+                    "after_ten": round(sum(after) / len(after), 2) if after else None,
+                })
+        return out
+
+    rival = {}
+    for phase in ("auction", "open30"):
+        hit = total = 0
+        for plan_id in plans:
+            before = (others.get((plan_id, phase)) or {}).get("rival")
+            after = (others.get((plan_id, "close")) or {}).get("rival")
+            if before and after and before["spread"] and after["spread"] != before["spread"]:
+                total += 1
+                hit += (before["spread"] > 0) == (after["spread"] - before["spread"] > 0)
+        rival[phase] = {"hit": hit, "n": total}
+    return {
+        "days": len(closes),
+        "grades": table("grade", ("一字", "强于预期", "偏强", "偏弱", "弱于预期")),
+        "results": table("result", ("维持强", "转强", "下调", "放弃", "转弱")),
+        "rival": rival,
+    }

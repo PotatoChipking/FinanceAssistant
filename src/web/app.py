@@ -38,6 +38,7 @@ from src.web.api import (
     tasks,
     backtests,
     t_monitor,
+    auction_plan,
     trades,
     review,
 )
@@ -217,6 +218,12 @@ app.include_router(
     t_monitor.router,
     prefix="/api/t-monitor",
     tags=["t-monitor"],
+    dependencies=protected,
+)
+app.include_router(
+    auction_plan.router,
+    prefix="/api/auction-plan",
+    tags=["auction-plan"],
     dependencies=protected,
 )
 app.include_router(

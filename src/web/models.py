@@ -1511,3 +1511,36 @@ class ChatMessage(Base):
     role = Column(String, nullable=False, default="user")  # user/assistant/system
     content = Column(Text, nullable=False, default="")
     created_at = Column(DateTime, server_default=func.now())
+
+
+class AuctionPlan(Base):
+    """竞价早盘票池：前一晚从复盘导入并锁定，每个目标日一份"""
+
+    __tablename__ = "auction_plans"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    target_date = Column(String, nullable=False, unique=True)  # YYYY-MM-DD
+    source_date = Column(String, nullable=False)
+    payload = Column(JSON, nullable=False)
+    late = Column(Boolean, default=False)  # 当天 9:25 后才导入，不计入统计
+    locked_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+
+class AuctionSnapshot(Base):
+    """竞价早盘结论：auction / open30 / close 各一份，存下后不改写"""
+
+    __tablename__ = "auction_snapshots"
+    __table_args__ = (
+        UniqueConstraint("plan_id", "phase", name="uq_auction_snapshot_phase"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    plan_id = Column(Integer, ForeignKey("auction_plans.id", ondelete="CASCADE"), nullable=False)
+    phase = Column(String, nullable=False)
+    taken_at = Column(DateTime, nullable=False)
+    result = Column(JSON, nullable=False)
+    message = Column(Text, nullable=False, default="")
+    ai_text = Column(Text, default="")
+    notified = Column(Boolean, default=False)
+    notify_error = Column(Text, default="")
