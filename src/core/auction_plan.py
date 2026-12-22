@@ -485,12 +485,13 @@ async def ai_comment(message: str) -> str:
 async def push(title: str, content: str) -> tuple[bool, str]:
     db = SessionLocal()
     try:
-        channels = db.query(NotifyChannel).filter(NotifyChannel.enabled.is_(True), NotifyChannel.is_default.is_(True)).all()
+        enabled = db.query(NotifyChannel).filter(NotifyChannel.enabled.is_(True)).all()
+        channels = [c for c in enabled if c.is_default] or enabled  # 没设默认渠道时，用全部已启用的
         targets = [(c.type, c.config or {}) for c in channels]
     finally:
         db.close()
     if not targets:
-        return False, "没有启用默认通知渠道"
+        return False, "没有已启用的通知渠道"
     notifier = NotifierManager()
     for kind, config in targets:
         notifier.add_channel(kind, config)

@@ -187,7 +187,7 @@ def test_ai_failure_still_pushes_rule_result(db, monkeypatch):
     session = db()
     session.add(AIService(id=1, name="x", base_url="http://x", api_key="k"))
     session.add(AIModel(id=1, name="m", service_id=1, model="m", is_default=True))
-    session.add(NotifyChannel(name="钉钉", type="dingtalk", config={}, enabled=True, is_default=True))
+    session.add(NotifyChannel(name="钉钉", type="dingtalk", config={}, enabled=True, is_default=False))
     session.commit()
     at(monkeypatch, "2026-12-22T10:01:00")
     core.save_plan(json.dumps(package()), [])
