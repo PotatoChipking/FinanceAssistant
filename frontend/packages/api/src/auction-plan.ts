@@ -34,6 +34,9 @@ export interface AuctionRow {
   grade: string | null
   volume_ratio: number | null
   volume_note?: string | null
+  volume_level?: string | null
+  gap_amount?: number | null
+  read?: string
   rate: { promote: number; n: number } | null
   ten?: number | null
   ten_ratio?: number | null
@@ -46,7 +49,7 @@ export interface AuctionRow {
 export interface AuctionResult {
   rows: AuctionRow[]
   missing: string[]
-  main: { name: string | null; strong: number; total: number; before?: number }
+  main: { name: string | null; strong: number; total: number; before?: number; view?: string }
   rival: { main_name: string; rival_name: string; main: number; rival: number; spread: number; pattern: string; before?: number; change?: string } | null
   scenario?: { landed: string | null; note: string }
 }

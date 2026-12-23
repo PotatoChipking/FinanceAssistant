@@ -312,7 +312,7 @@ export default function AuctionPlanPage() {
                 {payload.main.name || '无'}
                 {payload.main.expect ? `，倾向${payload.main.expect}` : ''}
                 {main?.total
-                  ? `。前排 ${main.total} 只里 ${main.strong} 只${main.before != null ? `仍强（竞价时 ${main.before} 只）` : '偏强以上'}`
+                  ? `。前排 ${main.total} 只里 ${main.strong} 只${main.before != null ? `仍强（竞价时 ${main.before} 只）` : '偏强以上'}${main.view ? `，${main.view}` : ''}`
                   : payload.main.front.length ? `。前排：${payload.main.front.map(c => names[c] || c).join('、')}` : ''}
                 {payload.main.why ? <span className="block text-[12px] text-muted-foreground">{payload.main.why}</span> : null}
               </dd>
@@ -387,13 +387,14 @@ export default function AuctionPlanPage() {
                     <div className="grid grid-cols-3 gap-3 md:contents">
                       <Cell
                         label="竞价" value={a?.gap} tag={a?.grade}
-                        note={a?.volume_ratio != null ? `量为昨日 ${a.volume_ratio}%${a.volume_note ? '（昨零开板，偏高）' : ''}` : p.band && !a ? `分档 ${p.band.join(' / ')}` : null}
+                        note={a?.volume_ratio != null ? `${a.gap_amount ? `${(a.gap_amount / 1e8).toFixed(2)} 亿，` : ''}为昨日 ${a.volume_ratio}%${a.volume_level ? `，${a.volume_level}` : a.volume_note ? '（昨天成交很少，偏高）' : ''}` : p.band && !a ? `分档 ${p.band.join(' / ')}` : null}
                       />
                       <Cell label="10:00" value={t?.ten} tag={t?.result} note={t?.ten_ratio != null ? `量为昨日 ${t.ten_ratio}%` : null} />
                       <Cell label="收盘" value={c?.ret} tag={c?.promoted ? '晋级' : null} />
                     </div>
                     <div className="min-w-0">
                       <div className="text-[13px] text-foreground">{(t || a)?.advice || '等 9:26 竞价'}</div>
+                      {a?.read ? <div className="text-[12px] text-foreground/80">{a.read}</div> : null}
                       <div className="text-[12px] text-muted-foreground">
                         {rate ? `同类历史晋级 ${(rate.promote * 100).toFixed(0)}%（${rate.n} 只${rate.n < 20 ? '，样本少' : ''}）` : p.base != null ? `基础晋级率 ${(p.base * 100).toFixed(0)}%` : ''}
                       </div>

@@ -33,6 +33,7 @@ MINUTE_URL = "https://web.ifzq.gtimg.cn/appstock/app/minute/query"
 PHASES = {"auction": "9:26 竞价", "open30": "10:01 早盘", "close": "收盘结算"}
 READY_AT = {"auction": "0925", "open30": "1000", "close": "1500"}
 IDENTITIES = ("可试错", "风向标", "只观察")
+THIN_AMOUNT = 1e8  # 昨日零开板且成交不到 1 亿：竞价量占比没有可比性
 STRONG_GRADES = ("一字", "强于预期", "偏强")
 STRONG_RESULTS = ("维持强", "转强")
 OPS: dict[str, Callable[[float, float], bool]] = {
@@ -159,6 +160,7 @@ def parse_minute(payload: dict, symbol: str) -> dict:
         "clock": last_key,
         "prev_close": prev_close,
         "gap": pct(opened) if opened > 0 else None,
+        "gap_price": opened if opened > 0 else None,
         "gap_amount": first[1] if first else float(quote[37]) * 10_000 if "0925" <= stamp[8:12] < "0930" else None,
         "ten": pct(ten[0]) if ten else None,
         "ten_price": ten[0] if ten else None,
@@ -262,6 +264,46 @@ def advice(item: dict, phase: str, g: str | None, result: str | None, cap: str) 
     return "强势没有延续，不新开" if trial else "强势没有延续，只观察"
 
 
+def volume_levels(rows: list[dict]) -> dict[str, str]:
+    """竞价量在今天票池里的相对大小；昨日封死、成交不到 1 亿的不参与排队。只作解读，不改结论。"""
+    ranked = sorted((r for r in rows if r["volume_ratio"] is not None and not r["volume_note"]), key=lambda r: r["volume_ratio"])
+    if len(ranked) < 3:
+        return {}
+    edge = max(1, len(ranked) // 3)
+    names = ["量小"] * edge + ["量中"] * (len(ranked) - 2 * edge) + ["量大"] * edge
+    return {r["code"]: name for r, name in zip(ranked, names)}
+
+
+def read_auction(row: dict) -> str:
+    """量价合起来的一句解读（经验说法，未校准）。"""
+    g, level, ratio = row["grade"], row.get("volume_level"), row["volume_ratio"]
+    if g is None or ratio is None:
+        return ""
+    strong = g in STRONG_GRADES
+    if row["volume_note"]:
+        if ratio >= 100:
+            return "昨天封死没怎么成交，今天竞价就放量" + ("，仍一字，但有人在卖" if g == "一字" else "且没封住，分歧明显加大")
+        return "昨天封死、基数小，竞价量不大" + ("，封得还稳" if g == "一字" else "，先看开盘承接" if strong else "，跟风资金没来")
+    if g == "一字":
+        return {"量大": "一字但竞价换手偏多，有人借机卖", "量小": "一字且量小，筹码锁得稳"}.get(level or "", "一字，量能一般")
+    if strong:
+        return {"量大": "高开有量，承接较实", "量小": "高开但量小，容易冲高回落"}.get(level or "", "高开，量能一般")
+    return {"量大": "低开还放量，抛压重", "量小": "低开缩量，卖的不多但也没人接"}.get(level or "", "开得弱，量能一般")
+
+
+def front_view(strong: int, total: int, expect: str | None) -> str:
+    """主线前排强弱对照昨晚预期（比例门槛未回测，仅作初判）。"""
+    if not total:
+        return ""
+    seen = "延续" if strong * 3 >= total * 2 else "退潮" if strong * 3 <= total else "分歧"
+    if not expect:
+        return f"偏向{seen}"
+    if seen == expect:
+        return f"与昨晚预期的{expect}一致"
+    order = ("退潮", "分歧", "延续")
+    return f"偏向{seen}，{'强于' if order.index(seen) > order.index(expect) else '弱于'}昨晚预期的{expect}" if expect in order else f"偏向{seen}"
+
+
 def _rate(payload: dict, item: dict, g: str | None, key: str | None = None) -> dict | None:
     cell = ((payload.get("rates") or {}).get(item.get("cls") or "") or {}).get(g or "")
     if key and cell:
@@ -331,8 +373,8 @@ def analyze(payload: dict, phase: str, quotes: dict[str, dict], earlier: dict[st
         ratio = lambda amount: round(amount / prev_amount * 100, 1) if amount and prev_amount else None
         row = {
             "code": item["code"], "name": item["name"], "board": item.get("board"), "role": item.get("role"), "identity": item["identity"],
-            "gap": gap, "grade": g, "volume_ratio": ratio(q.get("gap_amount")),
-            "volume_note": "昨日零开板，比值天然偏高" if item.get("opens") == 0 else None,
+            "gap": gap, "gap_price": q.get("gap_price"), "gap_amount": q.get("gap_amount"), "grade": g, "volume_ratio": ratio(q.get("gap_amount")),
+            "volume_note": "昨日封死、成交很少，比值天然偏高" if item.get("opens") == 0 and (prev_amount or 0) < THIN_AMOUNT else None,
             "rate": _rate(payload, item, g),
         }
         if phase != "auction":
@@ -353,6 +395,10 @@ def analyze(payload: dict, phase: str, quotes: dict[str, dict], earlier: dict[st
         else:
             row["advice"] = advice(item, phase, g, row.get("result"), cap)
         rows.append(row)
+    levels = volume_levels(rows)
+    for row in rows:
+        row["volume_level"] = levels.get(row["code"])
+        row["read"] = read_auction(row)
     front = [r for r in rows if r["code"] in set(payload["main"]["front"]) and (r["grade"] if phase == "auction" else r.get("result"))]
     if phase == "auction":
         strong = [r for r in front if r["grade"] in STRONG_GRADES]
@@ -362,7 +408,10 @@ def analyze(payload: dict, phase: str, quotes: dict[str, dict], earlier: dict[st
         "phase": phase,
         "rows": rows,
         "missing": [r["name"] for r in rows if r["gap"] is None],
-        "main": {"name": payload["main"].get("name"), "strong": len(strong), "total": len(front)},
+        "main": {
+            "name": payload["main"].get("name"), "strong": len(strong), "total": len(front),
+            "view": front_view(len(strong), len(front), payload["main"].get("expect")),
+        },
         "rival": _spread(payload, quotes, {"auction": "gap", "open30": "ten", "close": "last"}[phase]),
     }
     before = (earlier.get("auction") or {}).get("main") or {}
@@ -383,8 +432,41 @@ def signed(value: float | None) -> str:
     return "--" if value is None else f"{value:+.1f}%"
 
 
+def money(value: float | None) -> str:
+    if value is None:
+        return "--"
+    return f"{value / 1e8:.2f} 亿" if value >= 1e7 else f"{value / 1e4:.0f} 万"
+
+
+def times(ratio: float | None) -> str:
+    """占昨日全天成交额的比例；超过一倍时说倍数。"""
+    if ratio is None:
+        return ""
+    return f"昨日全天的 {ratio / 100:.1f} 倍" if ratio >= 100 else f"昨日全天的 {ratio:.1f}%"
+
+
+def ticket_text(r: dict, phase: str) -> list[str]:
+    """一只票两行：先数字，再解读和历史参考。"""
+    if phase == "close":
+        return [f"- {r['name']} 竞价{r['grade'] or '无分档'} → 收盘 {signed(r['ret'])}{'，晋级' if r['promoted'] else ''}"]
+    if r["gap"] is None:
+        return [f"- {r['name']}：行情没取到"]
+    rate = f"同类晋级 {r['rate']['promote']:.0%}（{r['rate']['n']} 只）" if r.get("rate") else ""
+    if phase == "auction":
+        head = f"- {r['name']} {signed(r['gap'])}，{r['grade'] or '无分档'}；竞价成交 {money(r.get('gap_amount'))}"
+        if r["volume_ratio"] is not None:
+            head += f"，{times(r['volume_ratio'])}{'，' + r['volume_level'] if r.get('volume_level') else ''}"
+        line = f"竞价价 {r['gap_price']:.2f} 元" if r.get("gap_price") and r["grade"] in ("强于预期", "偏强", "偏弱") else ""
+        return [head, "  " + "；".join(x for x in (r.get("read"), rate, line) if x)]
+    head = f"- {r['name']} {signed(r['gap'])} → {signed(r.get('ten'))}，{r.get('result') or '未判断'}"
+    if r.get("ten_ratio") is not None:
+        head += f"；半小时成交为{times(r['ten_ratio'])}"
+    note = "仍封住" if r.get("sealed") else "" if r.get("ten") is None else "高于竞价价" if r["ten"] >= r["gap"] else "跌破竞价价"
+    return [head, "  " + "；".join(x for x in (note, rate) if x)]
+
+
 def compose_message(payload: dict, result: dict) -> tuple[str, str]:
-    """推送文案：先主线，再对手盘，再逐票应对。"""
+    """推送文案：先主线，再对手盘，再按应对分组逐票分析。"""
     phase, state, main, rival = result["phase"], payload["state"], result["main"], result["rival"]
     title = f"{PHASES[phase]}｜{payload['target_date'][5:]}"
     lines = [f"{state['label']}，仓位 {state['cap']}，可试错 {state.get('tradable', 0)} 只"]
@@ -393,7 +475,7 @@ def compose_message(payload: dict, result: dict) -> tuple[str, str]:
         text = f"主线{main['name']}：前排 {main['total']} 只里 {main['strong']} 只{word}"
         if main.get("before") is not None:
             text += f"（竞价时 {main['before']} 只）"
-        lines.append(text)
+        lines.append(text + (f"，{main['view']}" if main.get("view") and phase != "close" else ""))
     if rival:
         text = f"对手盘：{rival['main_name']} {rival['main']:+.2f}%，{rival['rival_name']} {rival['rival']:+.2f}%，{rival['pattern']}"
         if rival.get("change"):
@@ -402,20 +484,34 @@ def compose_message(payload: dict, result: dict) -> tuple[str, str]:
     if result.get("scenario"):
         s = result["scenario"]
         lines.append(f"大盘剧本：{'暂落在「' + s['landed'] + '」，' if s['landed'] else ''}{s['note']}")
-    groups: dict[str, list[str]] = {}
+    groups: dict[str, list[dict]] = {}
     for r in result["rows"]:
-        if phase == "close":
-            mark = "，晋级" if r["promoted"] else ""
-            groups.setdefault("逐票结果", []).append(f"{r['name']} 竞价{r['grade'] or '无分档'} → 收盘 {signed(r['ret'])}{mark}")
-            continue
-        now_text = signed(r["gap"]) if phase == "auction" else f"{signed(r['gap'])} → {signed(r.get('ten'))}"
-        label = (r["grade"] or "无分档") if phase == "auction" else (r.get("result") or "未判断")
-        groups.setdefault(r["advice"], []).append(f"{r['name']} {now_text}（{label}）")
-    for head, items in groups.items():
-        lines += ["", f"{head}：", *[f"- {x}" for x in items]]
+        groups.setdefault("逐票结果" if phase == "close" else r["advice"], []).append(r)
+    for head, rows in groups.items():
+        lines += ["", f"{head}："]
+        for r in rows:
+            lines += ticket_text(r, phase)
     if phase != "close":
-        lines += ["", "竞价分档为样本内统计，竞价量未校准；仅为条件式提示，不构成买卖建议。"]
+        lines += ["", "结论只看涨幅分档；量的大小是和今天票池里其他票比，解读为经验说法，未校准。仅为条件式提示，不构成买卖建议。"]
     return title, "\n".join(lines)
+
+
+GIVE_UP = ("放弃", "别看", "不用看", "不看", "出局", "剔除")
+
+
+def faithful(text: str, result: dict) -> bool:
+    """AI 改写不得改变结论：说某只票放弃、买不到或转强时，必须与规则一致。"""
+    checks = (
+        (GIVE_UP, lambda r: r.get("advice", "").startswith("当天放弃")),
+        (("买不到", "一字"), lambda r: r["grade"] == "一字"),
+        (("转强", "确认强势"), lambda r: r.get("result") in STRONG_RESULTS),
+    )
+    for clause in re.split(r"[。；;！!？?\n，,]", text):
+        named = [r for r in result["rows"] if r["name"] in clause]
+        for words, ok in checks:
+            if any(w in clause for w in words) and not all(ok(r) for r in named):
+                return False
+    return True
 
 
 # ---------- 存取与执行 ----------
@@ -472,7 +568,9 @@ async def ai_comment(message: str) -> str:
         db.close()
     prompt = (
         "你把一份已经算好的盘中结论改写成两到三句口语化中文，帮读者一眼看懂重点。"
-        "只能复述给出的结论，不得新增数字、判断、预测或买卖建议，不得改变任何一只票的结论。不用列表，不超过 120 字。"
+        "只能复述给出的结论，不得新增数字、判断、预测或买卖建议，不得改变任何一只票的结论。"
+        "只有列在「当天放弃」下面的票才能说放弃；写着「等 10:00」的票只能说等 10:00。"
+        "优先说主线前排的强弱和量价上最值得注意的一两只，不用逐只点名。不用列表，不超过 120 字。"
     )
     try:
         text = await asyncio.wait_for(AIClient(*config).chat(prompt, message, temperature=0.2), timeout=25)
@@ -547,6 +645,9 @@ async def run_phase(phase: str, *, target_date: str | None = None, notify: bool 
         result = analyze(payload, phase, quotes, earlier, facts)
         title, message = compose_message(payload, result)
         comment = await ai_comment(message) if phase != "close" else ""
+        if comment and not faithful(comment, result):
+            logger.warning("[竞价] AI 改写与规则结论不符，已弃用: %s", comment)
+            comment = ""
         db = SessionLocal()
         try:
             snap = AuctionSnapshot(plan_id=plan_id, phase=phase, taken_at=current, result=result, message=message, ai_text=comment)

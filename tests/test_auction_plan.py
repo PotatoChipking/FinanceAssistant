@@ -39,7 +39,7 @@ def package(**kw):
 
 def quote(gap, ten=None, last=None, prev=10.0):
     price = lambda p: None if p is None else round(prev * (1 + p / 100), 2)
-    return {"date": "20261222", "clock": "1500", "prev_close": prev, "gap": gap, "gap_amount": 5e6, "ten": ten, "ten_price": price(ten),
+    return {"date": "20261222", "clock": "1500", "prev_close": prev, "gap": gap, "gap_price": price(gap), "gap_amount": 5e6, "ten": ten, "ten_price": price(ten),
             "ten_amount": 4e7, "last": last, "last_price": price(last)}
 
 
@@ -221,3 +221,37 @@ def test_ai_failure_still_pushes_rule_result(db, monkeypatch):
     assert len(sent) == 2 and sent[0][1].startswith("退潮尾声") and sent[1][1].startswith("前排仍强。")
     plan = session.query(core.AuctionPlan).first()
     assert core.snapshots_of(session, plan.id)["open30"].notified is True
+
+
+def test_volume_reading_uses_today_pool_and_skips_sealed():
+    """竞价量在票池内排大小；昨天封死的票单独解读，不参与排队"""
+    pool = [item(f"00000{i}", opens=2) for i in range(1, 5)] + [item("000009", opens=0, prev_amount=3e7)]
+    quotes = {f"00000{i}": dict(quote(2), gap_amount=i * 1e6) for i in range(1, 5)} | {"000009": dict(quote(9), gap_amount=4e7)}
+    rows = {r["code"]: r for r in core.analyze(package(pool=pool), "auction", quotes, {})["rows"]}
+    assert [rows[f"00000{i}"]["volume_level"] for i in range(1, 5)] == ["量小", "量中", "量中", "量大"]
+    assert rows["000009"]["volume_level"] is None and "分歧明显加大" in rows["000009"]["read"]
+    assert "容易冲高回落" in rows["000001"]["read"] and "承接较实" in rows["000004"]["read"]
+
+
+def test_message_contains_volume_and_reference():
+    """推送里要有竞价成交、占昨日比例、解读、历史晋级率和竞价价"""
+    text = core.compose_message(package(), core.analyze(package(), "auction", {c: quote(2) for c in ("000001", "000002", "000003")}, {}))[1]
+    for part in ("竞价成交 500 万", "昨日全天的 5.0%", "同类晋级 20%", "竞价价 10.20 元", "偏向延续"):
+        assert part in text
+
+
+def test_front_view_against_expectation():
+    """前排强弱对照昨晚预期"""
+    assert core.front_view(5, 6, "分歧") == "偏向延续，强于昨晚预期的分歧"
+    assert core.front_view(3, 6, "分歧") == "与昨晚预期的分歧一致"
+    assert core.front_view(1, 6, "分歧") == "偏向退潮，弱于昨晚预期的分歧"
+    assert core.front_view(0, 0, "分歧") == ""
+
+
+def test_ai_text_that_changes_a_conclusion_is_dropped():
+    """2026-12-23 实例：规则说等 10:00，AI 写成直接放弃，必须弃用"""
+    quotes = {"000001": quote(0), "000002": quote(-3), "000003": quote(10)}
+    result = core.analyze(package(), "auction", quotes, {})
+    assert not core.faithful("票000001偏弱直接放弃。", result)
+    assert not core.faithful("票000001买不到。", result)
+    assert core.faithful("票000002当天放弃，票000003买不到，票000001等 10 点再看。", result)
