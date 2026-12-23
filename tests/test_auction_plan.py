@@ -180,13 +180,11 @@ def test_no_plan_is_quiet(db, monkeypatch):
     assert (run("auction"))["status"] == "no_plan"
 
 
-def test_ai_failure_still_pushes_rule_result(db, monkeypatch):
-    """大模型出错时照常保存并推送规则结论，成功时把解读放在最前"""
-    from src.web.models import AIModel, AIService, NotifyChannel
+def test_push_uses_rule_text_and_any_enabled_channel(db, monkeypatch):
+    """推送只含规则文案；没设默认渠道时用全部已启用渠道"""
+    from src.web.models import NotifyChannel
 
     session = db()
-    session.add(AIService(id=1, name="x", base_url="http://x", api_key="k"))
-    session.add(AIModel(id=1, name="m", service_id=1, model="m", is_default=True))
     session.add(NotifyChannel(name="钉钉", type="dingtalk", config={}, enabled=True, is_default=False))
     session.commit()
     at(monkeypatch, "2026-12-22T10:01:00")
@@ -202,25 +200,11 @@ def test_ai_failure_still_pushes_rule_result(db, monkeypatch):
             sent.append((title, content))
             return {"success": True}
 
-    class Client:
-        reply: object = RuntimeError("超时")
-
-        def __init__(self, *args):
-            pass
-
-        async def chat(self, *args, **kwargs):
-            if isinstance(self.reply, Exception):
-                raise self.reply
-            return self.reply
-
     monkeypatch.setattr(core, "NotifierManager", Notifier)
-    monkeypatch.setattr(core, "AIClient", Client)
-    assert run("auction")["status"] == "ok"
-    Client.reply = "前排仍强。"
-    assert run("open30")["status"] == "ok"
-    assert len(sent) == 2 and sent[0][1].startswith("退潮尾声") and sent[1][1].startswith("前排仍强。")
-    plan = session.query(core.AuctionPlan).first()
-    assert core.snapshots_of(session, plan.id)["open30"].notified is True
+    assert run("auction")["status"] == run("open30")["status"] == "ok"
+    snaps = core.snapshots_of(session, session.query(core.AuctionPlan).first().id)
+    assert [c for _, c in sent] == [snaps["auction"].message, snaps["open30"].message]
+    assert snaps["open30"].notified is True
 
 
 def test_volume_reading_uses_today_pool_and_skips_sealed():
@@ -236,22 +220,13 @@ def test_volume_reading_uses_today_pool_and_skips_sealed():
 def test_message_contains_volume_and_reference():
     """推送里要有竞价成交、占昨日比例、解读、历史晋级率和竞价价"""
     text = core.compose_message(package(), core.analyze(package(), "auction", {c: quote(2) for c in ("000001", "000002", "000003")}, {}))[1]
-    for part in ("竞价成交 500 万", "昨日全天的 5.0%", "同类晋级 20%", "竞价价 10.20 元", "偏向延续"):
+    for part in ("竞价成交 500 万", "昨日全天的 5.0%", "同类晋级 20%", "竞价价 10.20 元"):
         assert part in text
 
 
-def test_front_view_against_expectation():
-    """前排强弱对照昨晚预期"""
-    assert core.front_view(5, 6, "分歧") == "偏向延续，强于昨晚预期的分歧"
-    assert core.front_view(3, 6, "分歧") == "与昨晚预期的分歧一致"
-    assert core.front_view(1, 6, "分歧") == "偏向退潮，弱于昨晚预期的分歧"
-    assert core.front_view(0, 0, "分歧") == ""
-
-
-def test_ai_text_that_changes_a_conclusion_is_dropped():
-    """2026-12-23 实例：规则说等 10:00，AI 写成直接放弃，必须弃用"""
-    quotes = {"000001": quote(0), "000002": quote(-3), "000003": quote(10)}
-    result = core.analyze(package(), "auction", quotes, {})
-    assert not core.faithful("票000001偏弱直接放弃。", result)
-    assert not core.faithful("票000001买不到。", result)
-    assert core.faithful("票000002当天放弃，票000003买不到，票000001等 10 点再看。", result)
+def test_front_reports_count_and_expectation_only():
+    """主线只报几只强和昨晚预期，不推断延续或退潮"""
+    raw = package()
+    raw["main"]["expect"] = "分歧"
+    text = core.compose_message(raw, core.analyze(raw, "auction", {c: quote(2) for c in ("000001", "000002")}, {}))[1]
+    assert "前排 2 只里 2 只偏强以上，昨晚预期分歧" in text and "偏向" not in text

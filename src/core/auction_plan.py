@@ -1,6 +1,6 @@
 """竞价早盘分析：导入前一晚的票池交接包，9:26 与 10:01 两次对照预期，收盘结算。
 
-结论全部由固定规则给出；大模型只把结论写成易读文字，不可用时照常产出。
+结论与文案全部由固定规则给出，不用大模型：2026-12-23 实盘中它改错过结论、加过无依据的评价，已按用户要求去掉。
 对手盘只展示强弱：2026-12-22 回测未通过，不参与个股结论。
 """
 
@@ -18,11 +18,10 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from src.core.ai_client import AIClient
 from src.core.market_mood import fetch_market_activity
 from src.core.notifier import NotifierManager
 from src.web.database import SessionLocal
-from src.web.models import AIModel, AIService, AuctionPlan, AuctionSnapshot, NotifyChannel
+from src.web.models import AuctionPlan, AuctionSnapshot, NotifyChannel
 
 logger = logging.getLogger(__name__)
 
@@ -291,19 +290,6 @@ def read_auction(row: dict) -> str:
     return {"量大": "低开还放量，抛压重", "量小": "低开缩量，卖的不多但也没人接"}.get(level or "", "开得弱，量能一般")
 
 
-def front_view(strong: int, total: int, expect: str | None) -> str:
-    """主线前排强弱对照昨晚预期（比例门槛未回测，仅作初判）。"""
-    if not total:
-        return ""
-    seen = "延续" if strong * 3 >= total * 2 else "退潮" if strong * 3 <= total else "分歧"
-    if not expect:
-        return f"偏向{seen}"
-    if seen == expect:
-        return f"与昨晚预期的{expect}一致"
-    order = ("退潮", "分歧", "延续")
-    return f"偏向{seen}，{'强于' if order.index(seen) > order.index(expect) else '弱于'}昨晚预期的{expect}" if expect in order else f"偏向{seen}"
-
-
 def _rate(payload: dict, item: dict, g: str | None, key: str | None = None) -> dict | None:
     cell = ((payload.get("rates") or {}).get(item.get("cls") or "") or {}).get(g or "")
     if key and cell:
@@ -410,7 +396,8 @@ def analyze(payload: dict, phase: str, quotes: dict[str, dict], earlier: dict[st
         "missing": [r["name"] for r in rows if r["gap"] is None],
         "main": {
             "name": payload["main"].get("name"), "strong": len(strong), "total": len(front),
-            "view": front_view(len(strong), len(front), payload["main"].get("expect")),
+            # 只报几只强，不推断延续或退潮：2026-12-23 按比例推断两次都错
+            "view": f"昨晚预期{payload['main']['expect']}" if payload["main"].get("expect") else "",
         },
         "rival": _spread(payload, quotes, {"auction": "gap", "open30": "ten", "close": "last"}[phase]),
     }
@@ -496,24 +483,6 @@ def compose_message(payload: dict, result: dict) -> tuple[str, str]:
     return title, "\n".join(lines)
 
 
-GIVE_UP = ("放弃", "别看", "不用看", "不看", "出局", "剔除")
-
-
-def faithful(text: str, result: dict) -> bool:
-    """AI 改写不得改变结论：说某只票放弃、买不到或转强时，必须与规则一致。"""
-    checks = (
-        (GIVE_UP, lambda r: r.get("advice", "").startswith("当天放弃")),
-        (("买不到", "一字"), lambda r: r["grade"] == "一字"),
-        (("转强", "确认强势"), lambda r: r.get("result") in STRONG_RESULTS),
-    )
-    for clause in re.split(r"[。；;！!？?\n，,]", text):
-        named = [r for r in result["rows"] if r["name"] in clause]
-        for words, ok in checks:
-            if any(w in clause for w in words) and not all(ok(r) for r in named):
-                return False
-    return True
-
-
 # ---------- 存取与执行 ----------
 
 
@@ -548,36 +517,11 @@ def serialize_plan(plan: AuctionPlan, snaps: dict[str, AuctionSnapshot]) -> dict
         "id": plan.id, "target_date": plan.target_date, "source_date": plan.source_date, "late": bool(plan.late),
         "locked_at": plan.locked_at.isoformat(timespec="seconds") if plan.locked_at else None, "payload": plan.payload,
         "snapshots": {
-            k: {"taken_at": s.taken_at.isoformat(timespec="seconds"), "result": s.result, "message": s.message, "ai_text": s.ai_text or "",
+            k: {"taken_at": s.taken_at.isoformat(timespec="seconds"), "result": s.result, "message": s.message,
                 "notified": bool(s.notified), "notify_error": s.notify_error or ""}
             for k, s in snaps.items()
         },
     }
-
-
-async def ai_comment(message: str) -> str:
-    """让默认模型把规则结论写成两三句话；没有模型、超时或出错都返回空。"""
-    db = SessionLocal()
-    try:
-        model = db.query(AIModel).filter(AIModel.is_default.is_(True)).first() or db.query(AIModel).first()
-        service = db.query(AIService).filter(AIService.id == model.service_id).first() if model else None
-        if not service or not service.api_key:
-            return ""
-        config = (service.base_url, service.api_key, model.model)
-    finally:
-        db.close()
-    prompt = (
-        "你把一份已经算好的盘中结论改写成两到三句口语化中文，帮读者一眼看懂重点。"
-        "只能复述给出的结论，不得新增数字、判断、预测或买卖建议，不得改变任何一只票的结论。"
-        "只有列在「当天放弃」下面的票才能说放弃；写着「等 10:00」的票只能说等 10:00。"
-        "优先说主线前排的强弱和量价上最值得注意的一两只，不用逐只点名。不用列表，不超过 120 字。"
-    )
-    try:
-        text = await asyncio.wait_for(AIClient(*config).chat(prompt, message, temperature=0.2), timeout=25)
-        return (text or "").strip()[:300]
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("[竞价] AI 解读失败，仅推送规则结论: %s", type(exc).__name__)
-        return ""
 
 
 async def push(title: str, content: str) -> tuple[bool, str]:
@@ -644,17 +588,13 @@ async def run_phase(phase: str, *, target_date: str | None = None, notify: bool 
         facts = await asyncio.to_thread(fetch_breadth) if phase == "open30" and live else None
         result = analyze(payload, phase, quotes, earlier, facts)
         title, message = compose_message(payload, result)
-        comment = await ai_comment(message) if phase != "close" else ""
-        if comment and not faithful(comment, result):
-            logger.warning("[竞价] AI 改写与规则结论不符，已弃用: %s", comment)
-            comment = ""
         db = SessionLocal()
         try:
-            snap = AuctionSnapshot(plan_id=plan_id, phase=phase, taken_at=current, result=result, message=message, ai_text=comment)
+            snap = AuctionSnapshot(plan_id=plan_id, phase=phase, taken_at=current, result=result, message=message)
             db.add(snap)
             db.commit()
             if notify:
-                ok, error = await push(title, f"{comment}\n\n{message}" if comment else message)
+                ok, error = await push(title, message)
                 snap.notified, snap.notify_error = ok, error
                 db.commit()
         finally:

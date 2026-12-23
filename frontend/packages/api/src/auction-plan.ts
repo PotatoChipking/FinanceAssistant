@@ -58,7 +58,6 @@ export interface AuctionSnapshot {
   taken_at: string
   result: AuctionResult
   message: string
-  ai_text: string
   notified: boolean
   notify_error: string
 }

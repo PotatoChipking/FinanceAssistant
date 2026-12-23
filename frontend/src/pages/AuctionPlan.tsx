@@ -343,11 +343,6 @@ export default function AuctionPlanPage() {
                 </>
               ) : null}
             </dl>
-            {latest?.ai_text ? (
-              <p className="border-t border-border/60 pt-3 text-[13px] leading-6 text-foreground">
-                <span className="mr-2 text-[11px] text-muted-foreground">AI 解读</span>{latest.ai_text}
-              </p>
-            ) : null}
             <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-border/60 pt-3 text-[12px]">
               {PHASES.map(p => {
                 const s = snaps[p.key]

@@ -45,7 +45,7 @@ bash scripts/install-hooks.sh                # Install pre-push hook (runs tests
   - `notifier.py` / `notify_dedupe.py` / `notify_policy.py` — Notification system (Telegram, WeChat Work, DingTalk, Bark, Webhook via Apprise)
   - `scheduler.py` — Agent scheduling
   - `paper_trading_engine.py` / `paper_trading_notifier.py` / `paper_trading_scheduler.py` — Paper trading system
-  - `auction_plan.py` / `auction_plan_scheduler.py` — 竞价早盘：导入 Economic 项目每晚生成的交接包（票池＋剧本），9:26 / 10:01 用固定规则给结论并推送，15:05 结算。大模型只改写文字，不参与判断；对手盘只展示
+  - `auction_plan.py` / `auction_plan_scheduler.py` — 竞价早盘：导入 Economic 项目每晚生成的交接包（票池＋剧本），9:26 / 10:01 用固定规则给结论并推送，15:05 结算。文案也由规则生成，不用大模型；对手盘只展示
   - `signals/` — Strategy signal generation (trend_follow, macd_golden, momentum, etc.)
   - `stock_link.py` — Shared utility for generating stock URLs (global `stock_link_platform` setting)
 - **`prompts/`** — Prompt templates used by agents (one file per agent).

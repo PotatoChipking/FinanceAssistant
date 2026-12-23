@@ -1541,6 +1541,6 @@ class AuctionSnapshot(Base):
     taken_at = Column(DateTime, nullable=False)
     result = Column(JSON, nullable=False)
     message = Column(Text, nullable=False, default="")
-    ai_text = Column(Text, default="")
+    ai_text = Column(Text, default="")  # 2026-12-23 起停用，保留历史内容
     notified = Column(Boolean, default=False)
     notify_error = Column(Text, default="")
