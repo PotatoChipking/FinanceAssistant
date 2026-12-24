@@ -3,9 +3,8 @@ import logging
 from abc import ABC, abstractmethod
 from datetime import datetime
 
-import httpx
-
 from src.core.cn_symbol import get_cn_prefix
+from src.core.http import sync_get
 from src.models.market import MarketCode, StockData, IndexData
 
 logger = logging.getLogger(__name__)
@@ -139,9 +138,7 @@ def _fetch_tencent_quotes(symbols: list[str]) -> list[dict]:
     if not symbols:
         return []
     url = TENCENT_QUOTE_URL + ",".join(symbols)
-    with httpx.Client() as client:
-        resp = client.get(url, timeout=10)
-        content = resp.content.decode("gbk", errors="ignore")
+    content = sync_get(url, timeout=10).content.decode("gbk", errors="ignore")
 
     results = []
     for line in content.strip().split(";"):

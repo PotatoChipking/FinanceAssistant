@@ -120,20 +120,7 @@ def test_eastmoney_intraday_parses_amount(monkeypatch):
                 }
             }
 
-    class _FakeClient:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def get(self, *args, **kwargs):
-            return _FakeResp()
-
-    monkeypatch.setattr(kline_collector.httpx, "Client", _FakeClient)
+    monkeypatch.setattr(kline_collector, "sync_get", lambda *args, **kwargs: _FakeResp())
     # 用独立 symbol 规避模块级缓存
     bars = kline_collector._fetch_eastmoney_intraday_klines(
         "TESTAMT", MarketCode.CN, "1min", 241
@@ -244,13 +231,12 @@ def test_intraday_refresh_reads_providers_even_with_cached_bars(monkeypatch: Mon
     monkeypatch.setattr(kline_collector, "_TENCENT_INTRADAY_CACHE", tencent_cache)
     monkeypatch.setattr(kline_collector, "_EASTMONEY_INTRADAY_CACHE", eastmoney_cache)
 
-    client = MagicMock()
-    client.__enter__.return_value = client
-    client.get.return_value.json.side_effect = [
+    get = MagicMock()
+    get.return_value.json.side_effect = [
         {"data": {"sh600519": {"m1": [["202611101001", "10", "11", "11", "10", "100", {}, "0.04"]]}}},
         {"data": {"klines": ["2026-11-10 10:01,10,11,11,10,100"]}},
     ]
-    monkeypatch.setattr(kline_collector.httpx, "Client", lambda **kwargs: client)
+    monkeypatch.setattr(kline_collector, "sync_get", get)
 
     tencent = kline_collector._fetch_tencent_intraday_klines
     eastmoney = kline_collector._fetch_eastmoney_intraday_klines
@@ -259,4 +245,4 @@ def test_intraday_refresh_reads_providers_even_with_cached_bars(monkeypatch: Mon
     [bar] = tencent("600519", MarketCode.CN, 1, refresh=True)
     assert (bar.close, bar.volume, bar.amount) == (11, 100, None)
     assert eastmoney("600519", MarketCode.CN, "1min", 1, refresh=True)[-1].close == 11
-    assert client.get.call_count == 2
+    assert get.call_count == 2

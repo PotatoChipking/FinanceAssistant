@@ -2,6 +2,7 @@
 
 import logging
 import threading
+import time
 from datetime import datetime, timezone
 
 from sqlalchemy import or_
@@ -14,7 +15,10 @@ MAX_INFRA_LOG_ENTRIES = 30_000
 MAX_BUFFERED_ENTRIES = 2_000
 BUFFER_SIZE = 80
 FLUSH_INTERVAL = 1.0  # seconds
-CLEANUP_EVERY_FLUSHES = 10
+CLEANUP_INTERVAL = 600.0  # seconds；清理要数两遍十几万行，十分钟一次足够
+CLOSE_TIMEOUT = 5.0
+# 每个请求都会打十来条连接明细，只有 WARNING 及以上才入库
+NETWORK_LOGGERS = ("httpx", "httpcore", "urllib3", "uvicorn.access")
 INFRA_LOGGER_PREFIXES = (
     "httpx",
     "httpcore",
@@ -50,21 +54,32 @@ def get_log_handler_stats() -> dict:
 
 
 class DBLogHandler(logging.Handler):
-    """Buffered logging handler that writes to the log_entries table."""
+    """Buffered logging handler that writes to the log_entries table.
+
+    写库只在一个常驻后台线程里做，打日志的线程（含事件循环）只往缓冲里放。
+    """
 
     def __init__(self, level=logging.DEBUG):
         super().__init__(level)
         self._buffer: list[dict] = []
-        self._lock = threading.Lock()
-        self._timer: threading.Timer | None = None
+        self._lock = threading.Lock()  # 只保护缓冲和统计，写库时不持有
+        self._write_lock = threading.Lock()  # 保证同一时刻只有一处在写库
+        self._wake = threading.Event()
+        self._stopping = False
         self._dropped_entries = 0
         self._flush_errors = 0
         self._last_flush_error = ""
         self._last_flush_at = None
-        self._flush_count = 0
+        self._last_cleanup = time.monotonic()
         global _ACTIVE_HANDLER
         _ACTIVE_HANDLER = self
-        self._start_flush_timer()
+        self._thread = threading.Thread(target=self._run, name="db-log-writer", daemon=True)
+        self._thread.start()
+
+    def filter(self, record: logging.LogRecord):
+        if record.levelno < logging.WARNING and record.name.startswith(NETWORK_LOGGERS):
+            return False
+        return super().filter(record)
 
     def emit(self, record: logging.LogRecord):
         try:
@@ -92,42 +107,40 @@ class DBLogHandler(logging.Handler):
                         del self._buffer[:overflow]
                         self._dropped_entries += overflow
                 self._buffer.append(entry)
-                if record.levelno >= logging.ERROR or len(self._buffer) >= BUFFER_SIZE:
-                    self._flush_unlocked()
+                urgent = record.levelno >= logging.ERROR or len(self._buffer) >= BUFFER_SIZE
+            if urgent:
+                self._wake.set()
         except Exception:
             # Avoid recursion if logging path fails
             pass
 
-    def _start_flush_timer(self):
-        self._timer = threading.Timer(FLUSH_INTERVAL, self._timed_flush)
-        self._timer.daemon = True
-        self._timer.start()
+    def _run(self):
+        while not self._stopping:
+            self._wake.wait(FLUSH_INTERVAL)
+            self._wake.clear()
+            self.flush()
 
-    def _timed_flush(self):
-        with self._lock:
-            self._flush_unlocked()
-        self._start_flush_timer()
-
-    def _flush_unlocked(self):
-        if not self._buffer:
-            return
-        entries = self._buffer[:]
-        self._buffer.clear()
-
-        try:
-            db = SessionLocal()
+    def flush(self):
+        """把缓冲写进数据库；失败只计数，不影响业务线程。"""
+        with self._write_lock:
+            with self._lock:
+                entries, self._buffer = self._buffer, []
+            if not entries:
+                return
             try:
-                db.bulk_insert_mappings(LogEntry, entries)
-                db.commit()
-                self._last_flush_at = datetime.now(timezone.utc)
-                self._flush_count += 1
-                if self._flush_count % CLEANUP_EVERY_FLUSHES == 0:
-                    self._cleanup(db)
-            finally:
-                db.close()
-        except Exception as e:
-            self._flush_errors += 1
-            self._last_flush_error = str(e)[:500]
+                db = SessionLocal()
+                try:
+                    db.bulk_insert_mappings(LogEntry, entries)
+                    db.commit()
+                    self._last_flush_at = datetime.now(timezone.utc)
+                    if time.monotonic() - self._last_cleanup >= CLEANUP_INTERVAL:
+                        self._last_cleanup = time.monotonic()
+                        self._cleanup(db)
+                finally:
+                    db.close()
+            except Exception as e:
+                self._flush_errors += 1
+                self._last_flush_error = str(e)[:500]
 
     def _cleanup(self, db):
         """Retention policy: prioritize preserving business logs."""
@@ -167,8 +180,9 @@ class DBLogHandler(logging.Handler):
                 db.commit()
 
     def close(self):
-        if self._timer:
-            self._timer.cancel()
-        with self._lock:
-            self._flush_unlocked()
+        self._stopping = True
+        self._wake.set()
+        if self._thread is not threading.current_thread():
+            self._thread.join(CLOSE_TIMEOUT)
+        self.flush()
         super().close()

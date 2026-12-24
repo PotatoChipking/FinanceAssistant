@@ -7,7 +7,7 @@ import threading
 import time
 from typing import Any
 
-import httpx
+from src.core.http import sync_get
 
 logger = logging.getLogger(__name__)
 
@@ -78,9 +78,9 @@ def fetch_sector_flows_tencent(top_n: int = 5) -> tuple[list[dict[str, Any]], fl
         "offset": 0,
         "count": 100,
     }
-    with httpx.Client(timeout=8, follow_redirects=True) as client:
-        resp = client.get(TENCENT_BOARD_RANK_URL, params=params, headers=TENCENT_HEADERS)
-        payload = resp.json()
+    payload = sync_get(
+        TENCENT_BOARD_RANK_URL, params=params, headers=TENCENT_HEADERS, timeout=8, follow_redirects=True
+    ).json()
     if payload.get("code") != 0:
         raise ValueError(f"腾讯板块排行返回异常: {payload.get('msg')}")
     return _parse_tencent_rank(payload, top_n)
@@ -88,8 +88,7 @@ def fetch_sector_flows_tencent(top_n: int = 5) -> tuple[list[dict[str, Any]], fl
 
 def fetch_index_changes_tencent() -> dict[str, Any]:
     """沪深指数涨跌幅(腾讯简版行情,GBK编码,~ 分隔,字段5=涨跌幅)。"""
-    with httpx.Client(timeout=8, follow_redirects=True) as client:
-        resp = client.get(TENCENT_QUOTE_URL, headers=TENCENT_HEADERS)
+    resp = sync_get(TENCENT_QUOTE_URL, headers=TENCENT_HEADERS, timeout=8, follow_redirects=True)
     text = resp.content.decode("gbk", errors="replace")
     result: dict[str, Any] = {"sh_change_pct": None, "sz_change_pct": None}
     for line in text.split(";"):

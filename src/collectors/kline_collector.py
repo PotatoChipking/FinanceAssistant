@@ -8,10 +8,10 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from math import isfinite
 
-import httpx
 import time
 
 from src.core.cn_symbol import get_cn_prefix, is_cn_sh
+from src.core.http import sync_get
 from src.core.providers.cache import TTLCache
 from src.models.market import MarketCode
 
@@ -60,12 +60,11 @@ def _fetch_stooq_us_klines(symbol: str) -> list[KlineData]:
     for attempt in range(3):
         try:
             timeout = 12 + attempt * 6
-            with httpx.Client(
-                follow_redirects=True, timeout=timeout, headers=headers
-            ) as client:
-                resp = client.get(url, params=params)
-                resp.raise_for_status()
-                text = resp.text
+            resp = sync_get(
+                url, params=params, headers=headers, timeout=timeout, follow_redirects=True
+            )
+            resp.raise_for_status()
+            text = resp.text
             last_err = None
             break
         except Exception as e:
@@ -157,14 +156,15 @@ def _fetch_eastmoney_klines(
     best: list[KlineData] = []
     for attempt in range(2):
         try:
-            with httpx.Client(
-                follow_redirects=True,
-                timeout=12 + attempt * 6,
+            resp = sync_get(
+                EASTMONEY_KLINE_URL,
+                params=params,
                 headers=headers,
-            ) as client:
-                resp = client.get(EASTMONEY_KLINE_URL, params=params)
-                resp.raise_for_status()
-                payload = resp.json()
+                timeout=12 + attempt * 6,
+                follow_redirects=True,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
 
             raw = (
                 (payload or {}).get("data", {}).get("klines", [])
@@ -249,14 +249,15 @@ def _fetch_eastmoney_intraday_klines(
     best: list[KlineData] = []
     for attempt in range(2):
         try:
-            with httpx.Client(
-                follow_redirects=True,
-                timeout=8 + attempt * 4,
+            resp = sync_get(
+                EASTMONEY_KLINE_URL,
+                params=params,
                 headers=headers,
-            ) as client:
-                resp = client.get(EASTMONEY_KLINE_URL, params=params)
-                resp.raise_for_status()
-                payload = resp.json()
+                timeout=8 + attempt * 4,
+                follow_redirects=True,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
 
             raw = (
                 (payload or {}).get("data", {}).get("klines", [])
@@ -397,9 +398,7 @@ def _fetch_tencent_klines(
         "_var": "kline_dayqfq",
     }
 
-    with httpx.Client(follow_redirects=True, timeout=10) as client:
-        resp = client.get(TENCENT_KLINE_URL, params=params)
-        text = resp.text
+    text = sync_get(TENCENT_KLINE_URL, params=params, timeout=10, follow_redirects=True).text
 
     # 解析 JS 变量格式: kline_dayqfq={...}
     if "=" not in text:
@@ -571,13 +570,15 @@ def _fetch_tencent_intraday_klines(
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
         "Referer": "https://gu.qq.com/",
     }
-    with httpx.Client(follow_redirects=True, timeout=10, headers=headers) as client:
-        response = client.get(
-            TENCENT_MINUTE_KLINE_URL,
-            params={"param": f"{tencent_sym},m1,,{safe_limit}"},
-        )
-        response.raise_for_status()
-        payload = response.json()
+    response = sync_get(
+        TENCENT_MINUTE_KLINE_URL,
+        params={"param": f"{tencent_sym},m1,,{safe_limit}"},
+        headers=headers,
+        timeout=10,
+        follow_redirects=True,
+    )
+    response.raise_for_status()
+    payload = response.json()
     rows = _parse_tencent_intraday_payload(payload, tencent_sym)
     if rows:
         rows = rows[-safe_limit:]

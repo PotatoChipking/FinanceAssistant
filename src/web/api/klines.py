@@ -1,4 +1,7 @@
 import asyncio
+import logging
+import threading
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime
 
 from fastapi import APIRouter, HTTPException
@@ -11,8 +14,16 @@ from src.core.signals.price_action import compute_price_action, price_action_par
 from src.core.strategy_catalog import get_strategy_profile_map
 from src.models.market import MarketCode
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 BATCH_CONCURRENCY = 5
+# 前端请求 20 秒超时；到点先把已算好的返回，没算完的下一轮再取
+SUMMARY_BATCH_TIMEOUT = 15.0
+
+# 单独的小线程池：全进程同时最多算 5 只，也不占用竞价、盯盘任务用的默认线程池
+_summary_pool = ThreadPoolExecutor(BATCH_CONCURRENCY, thread_name_prefix="kline-summary")
+_summary_inflight: dict[tuple[str, str], Future] = {}
+_summary_lock = threading.Lock()
 
 
 class KlineItem(BaseModel):
@@ -279,25 +290,40 @@ def get_price_action(symbol: str, market: str = "CN", days: int = 180):
     }
 
 
+def _safe_kline_summary(market: str, symbol: str) -> dict | None:
+    try:
+        return KlineCollector(MarketCode(market)).get_kline_summary(symbol)
+    except Exception as exc:  # noqa: BLE001 - 单只失败不影响其他票
+        logger.warning("K线摘要获取失败 %s:%s: %s", market, symbol, exc)
+        return None
+
+
+def _submit_summary(market: str, symbol: str) -> Future:
+    """同一只票已在计算就复用，避免上一轮没算完、下一轮又排一次。"""
+    key = (market, symbol)
+    with _summary_lock:
+        future = _summary_inflight.get(key)
+        if future is None:
+            future = _summary_pool.submit(_safe_kline_summary, market, symbol)
+            _summary_inflight[key] = future
+            future.add_done_callback(lambda _: _summary_inflight.pop(key, None))
+        return future
+
+
 @router.post("/summary/batch")
 async def get_kline_summary_batch(payload: KlineSummaryBatchRequest):
-    """批量获取K线摘要"""
+    """批量获取K线摘要；单只失败或超时时该只 summary 为 null，其余照常返回"""
     if not payload.items:
         return []
 
-    semaphore = asyncio.Semaphore(BATCH_CONCURRENCY)
-
-    async def _one(item: KlineSummaryItem):
-        market_code = _parse_market(item.market)
-        async with semaphore:
-            summary = await asyncio.to_thread(
-                KlineCollector(market_code).get_kline_summary,
-                item.symbol,
-            )
-        return {
+    futures = [asyncio.wrap_future(_submit_summary(item.market, item.symbol)) for item in payload.items]
+    # wait 到点不会取消没算完的任务，它们会在后台算完并写入 K 线缓存
+    await asyncio.wait(futures, timeout=SUMMARY_BATCH_TIMEOUT)
+    return [
+        {
             "symbol": item.symbol,
-            "market": market_code.value,
-            "summary": summary,
+            "market": item.market,
+            "summary": future.result() if future.done() else None,
         }
-
-    return await asyncio.gather(*[_one(item) for item in payload.items])
+        for item, future in zip(payload.items, futures)
+    ]

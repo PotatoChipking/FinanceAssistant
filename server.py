@@ -18,7 +18,7 @@ from src.web.models import (
     AppSettings,
     DataSource,
 )
-from src.web.log_handler import DBLogHandler
+from src.web.log_handler import DBLogHandler, NETWORK_LOGGERS
 from src.config import Settings, AppConfig, StockConfig
 from src.models.market import MarketCode
 from src.core.ai_client import AIClient
@@ -31,7 +31,9 @@ from src.core.auction_plan_scheduler import AuctionPlanScheduler
 from src.core.t_monitor_scheduler import TMonitorScheduler
 from src.core.breakout_validity_scheduler import BreakoutValidityScheduler
 from src.core.sector_valuation_scheduler import SectorValuationScheduler
+from src.core.memory_monitor import MemoryMonitorScheduler
 from src.core.agent_runs import record_agent_run
+from src.core.http import close_sync_client
 from src.core.log_context import install_log_record_factory, log_context
 from src.core.agent_catalog import (
     AGENT_SEED_SPECS,
@@ -57,6 +59,7 @@ t_monitor_scheduler: TMonitorScheduler | None = None
 auction_plan_scheduler: AuctionPlanScheduler | None = None
 breakout_validity_scheduler: BreakoutValidityScheduler | None = None
 sector_valuation_scheduler: SectorValuationScheduler | None = None
+memory_monitor_scheduler: MemoryMonitorScheduler | None = None
 
 
 def apply_proxy_env(proxy: str | None) -> None:
@@ -149,7 +152,8 @@ def setup_logging():
     分级策略:
     - root logger 始终 DEBUG,所有日志都会传播到 handler
     - 控制台 handler 按 LOG_LEVEL 过滤(默认 INFO),并丢弃 httpx 等三方库的 < WARNING 噪音
-    - DB handler 始终 DEBUG 全量收录,UI 日志板永远可以看到包括心跳/httpx 请求在内的完整记录
+    - DB handler 收录 DEBUG 起的业务日志;httpx/httpcore/urllib3/uvicorn.access 只收 WARNING 及以上
+      (每个请求十来条连接明细,曾占库里日志的九成以上,把业务日志挤掉)
     """
     console_level_name = os.environ.get("LOG_LEVEL", "INFO").upper()
     console_level = getattr(logging, console_level_name, logging.INFO)
@@ -179,7 +183,7 @@ def setup_logging():
     )
     root.addHandler(console)
 
-    # 数据库持久化: 始终全量收录,UI 日志板可查 DEBUG
+    # 数据库持久化: 业务日志收录 DEBUG,UI 日志板可查
     db_handler = DBLogHandler(level=logging.DEBUG)
     db_handler.setFormatter(logging.Formatter("%(message)s"))
     root.addHandler(db_handler)
@@ -193,10 +197,14 @@ def setup_logging():
         lg.propagate = True
         lg.setLevel(logging.DEBUG)
 
+    # 网络库在源头就只留 WARNING+,连日志记录都不生成
+    for name in NETWORK_LOGGERS:
+        logging.getLogger(name).setLevel(logging.WARNING)
+
 
 class _ConsoleNoiseFilter(logging.Filter):
     """控制台 handler 过滤器: 三方库的 INFO/DEBUG 不进 stdout,WARNING+ 仍然显示。
-    DB handler 不挂这个过滤器,UI 日志板能看到完整请求记录。
+    DB handler 不挂这个过滤器;网络库的明细由 setup_logging 在源头关掉。
 
     uvicorn.access 是每条请求的 access log(`INFO: 127.0.0.1 - "GET /api/..." 200 OK`),
     属于底层心跳;uvicorn / uvicorn.error 是应用级日志(启动、报错),保留。"""
@@ -1303,7 +1311,7 @@ async def lifespan(app):
 
     threading.Thread(target=refresh_stock_cache, daemon=True).start()
 
-    global scheduler, price_alert_scheduler, paper_trading_scheduler, context_maintenance_scheduler, t_monitor_scheduler, breakout_validity_scheduler, sector_valuation_scheduler, auction_plan_scheduler
+    global scheduler, price_alert_scheduler, paper_trading_scheduler, context_maintenance_scheduler, t_monitor_scheduler, breakout_validity_scheduler, sector_valuation_scheduler, auction_plan_scheduler, memory_monitor_scheduler
     scheduler = build_scheduler()
     scheduler.start()
     logger.info("Agent 调度器已启动")
@@ -1369,6 +1377,12 @@ async def lifespan(app):
         logger.info("上下文维护调度器已启动")
     except Exception as e:
         logger.error(f"上下文维护调度器启动失败: {e}")
+    try:
+        memory_monitor_scheduler = MemoryMonitorScheduler(timezone=Settings().app_timezone)
+        memory_monitor_scheduler.start()
+        logger.info("内存记录调度器已启动(每小时35分记录, 16:30 / 03:30 归还)")
+    except Exception as e:
+        logger.error(f"内存记录调度器启动失败: {e}")
     yield
     if scheduler:
         scheduler.shutdown()
@@ -1394,6 +1408,10 @@ async def lifespan(app):
     if context_maintenance_scheduler:
         context_maintenance_scheduler.shutdown()
         logger.info("上下文维护调度器已关闭")
+    if memory_monitor_scheduler:
+        memory_monitor_scheduler.shutdown()
+        logger.info("内存记录调度器已关闭")
+    close_sync_client()
     # 退出前将 WAL 合并回主库并截断，回收空间、缩短下次崩溃恢复时间
     try:
         from src.web.database import checkpoint_wal

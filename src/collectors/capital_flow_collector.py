@@ -3,9 +3,8 @@ import logging
 import time
 from dataclasses import dataclass
 
-import httpx
-
 from src.core.cn_symbol import is_cn_sh
+from src.core.http import sync_get
 from src.models.market import MarketCode
 
 logger = logging.getLogger(__name__)
@@ -77,9 +76,9 @@ class CapitalFlowCollector:
         }
 
         try:
-            with httpx.Client(follow_redirects=True, timeout=8) as client:
-                resp = client.get(EASTMONEY_FLOW_URL, params=params, headers=headers)
-                data = resp.json()
+            data = sync_get(
+                EASTMONEY_FLOW_URL, params=params, headers=headers, timeout=8, follow_redirects=True
+            ).json()
 
             if data.get("data") is None:
                 logger.warning(f"没有 data 数据 获取 {symbol} 资金流向失败: 无数据")

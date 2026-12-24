@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import { Plus, Trash2, Pencil, Search, X, TrendingUp, Bot, Play, RefreshCw, Wallet, PiggyBank, ArrowUpRight, ArrowDownRight, Building2, ChevronDown, ChevronRight, Cpu, Bell, Clock, Newspaper, ExternalLink, BarChart3, Brain, AlertTriangle, ClipboardList } from 'lucide-react'
-import { fetchAPI, recommendationsApi, stocksApi, type AIService, type NotifyChannel, type TradeRulesConfig } from '@panwatch/api'
+import { fetchAPI, insightApi, recommendationsApi, stocksApi, type AIService, type NotifyChannel, type TradeRulesConfig } from '@panwatch/api'
 import { useLocalStorage } from '@/lib/utils'
 import { SuggestionBadge, type SuggestionInfo, type KlineSummary } from '@panwatch/biz-ui/components/suggestion-badge'
 import { buildKlineSuggestion } from '@/lib/kline-scorer'
@@ -693,32 +693,19 @@ export default function StocksPage() {
     })()
   }, [stocks, portfolioRaw, refreshQuotes])
 
-  // 刷新 K 线摘要（并发受限的单个请求，避免批量接口慢）；并防止重入
+  // 刷新 K 线摘要（一次批量请求，并发和单只失败由后端处理）；并防止重入
   const refreshKlines = useCallback(async () => {
     if (klineRefreshInFlight.current) return klineRefreshInFlight.current
     const run = (async () => {
       const items = buildQuoteItems()
       if (items.length === 0) return
-      const limit = 5
-      const map: Record<string, KlineSummary> = {}
-      let idx = 0
-      const worker = async () => {
-        while (idx < items.length) {
-          const i = idx++
-          const it = items[i]
-          try {
-            const res = await fetchAPI<{ symbol: string; market: string; summary: KlineSummary }>(`/klines/${encodeURIComponent(it.symbol)}/summary?market=${encodeURIComponent(it.market)}`)
-            if (res && (res as any).summary) {
-              map[`${it.market}:${it.symbol}`] = (res as any).summary as KlineSummary
-            }
-          } catch {
-            // ignore single failure
-          }
-        }
+      try {
+        const map = await insightApi.klineSummaryBatch<KlineSummary>(items)
+        // 增量合并：本轮单只失败时保留旧值，避免技术徽章闪断/消失
+        setKlineSummaries(prev => ({ ...prev, ...map }))
+      } catch (e) {
+        console.warn('刷新 K 线摘要失败:', e)
       }
-      await Promise.all(Array.from({ length: Math.min(limit, items.length) }, () => worker()))
-      // 增量合并：本轮单只失败时保留旧值，避免技术徽章闪断/消失
-      setKlineSummaries(prev => ({ ...prev, ...map }))
     })()
     klineRefreshInFlight.current = run
     try { await run } finally { klineRefreshInFlight.current = null }

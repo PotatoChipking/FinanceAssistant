@@ -21,6 +21,19 @@ export const insightApi = {
   klineSummary: <T>(symbol: string, market: string) =>
     fetchAPI<T>(`/klines/${encodeURIComponent(symbol)}/summary?market=${encodeURIComponent(market)}`),
 
+  /** 批量取 K 线摘要，返回以 `市场:代码` 为键的表；取失败的票不在表里。 */
+  klineSummaryBatch: async <T>(items: Array<{ symbol: string; market: string }>): Promise<Record<string, T>> => {
+    const rows = await fetchAPI<Array<{ symbol: string; market: string; summary: T | null }>>('/klines/summary/batch', {
+      method: 'POST',
+      body: JSON.stringify({ items }),
+    })
+    const map: Record<string, T> = {}
+    for (const row of rows || []) {
+      if (row.summary) map[`${row.market}:${row.symbol}`] = row.summary
+    }
+    return map
+  },
+
   klines: <T>(symbol: string, params: { market: string; days?: number; interval?: string }) =>
     fetchAPI<T>(
       withQuery(`/klines/${encodeURIComponent(symbol)}`, {
