@@ -398,7 +398,11 @@ def _fetch_tencent_klines(
         "_var": "kline_dayqfq",
     }
 
-    text = sync_get(TENCENT_KLINE_URL, params=params, timeout=10, follow_redirects=True).text
+    resp = sync_get(TENCENT_KLINE_URL, params=params, timeout=10, follow_redirects=True)
+    if resp.status_code >= 400:
+        logger.warning("腾讯拒绝 %s 的日线请求: HTTP %s", symbol, resp.status_code)
+        raise RuntimeError(f"tencent HTTP {resp.status_code}")
+    text = resp.text
 
     # 解析 JS 变量格式: kline_dayqfq={...}
     if "=" not in text:

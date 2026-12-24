@@ -5,7 +5,8 @@ import logging
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
-from src.core.breakout_validity_scanner import run_daily
+from src.core.auction_plan import push
+from src.core.breakout_validity_scanner import coverage_alert, run_daily
 
 logger = logging.getLogger(__name__)
 
@@ -25,10 +26,22 @@ class BreakoutValidityScheduler:
         try:
             result = await asyncio.to_thread(run_daily)
             logger.info("[突破有效性] 每日任务完成: %s", result)
+            alert = coverage_alert(result)
         except Exception:
             logger.exception("[突破有效性] 每日任务异常")
+            alert = ("突破扫描没有完成", "今天的突破扫描中途出错，没有产出结果，详情见系统日志。")
         finally:
             self._running = False
+        if alert:
+            await self._alert(*alert)
+
+    async def _alert(self, title: str, content: str) -> None:
+        try:
+            ok, error = await push(title, content)
+        except Exception as exc:
+            ok, error = False, str(exc)
+        if not ok:
+            logger.warning("[突破有效性] 提醒发送失败: %s", error)
 
     async def trigger_once(self) -> dict:
         return await asyncio.to_thread(run_daily)

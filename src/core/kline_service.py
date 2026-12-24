@@ -25,7 +25,10 @@ def fetch_kline_response_sync(
     interval: str = "1d",
     cache_ttl_sec: float | None = None,
     refresh_intraday: bool = False,
+    fresh_date: str | None = None,
 ) -> ProviderResponse:
+    """fresh_date(仅 A 股日线)：本地缓存必须含该交易日收盘后的日线，否则重新拉取。"""
+
     normalized_interval = str(interval or "1d")
     ttl = cache_ttl_sec
     if ttl is None:
@@ -33,7 +36,8 @@ def fetch_kline_response_sync(
     req = ProviderRequest(
         symbols=(symbol,),
         market=_market_value(market),
-        extra=(("days", int(days or 60)), ("interval", normalized_interval)),
+        extra=(("days", int(days or 60)), ("interval", normalized_interval))
+        + ((("fresh_date", fresh_date),) if fresh_date else ()),
         refresh=refresh_intraday and is_intraday_interval(normalized_interval),
     )
     return _fetch_response_sync(req, ttl)
@@ -47,6 +51,7 @@ def fetch_klines_sync(
     interval: str = "1d",
     cache_ttl_sec: float | None = None,
     refresh_intraday: bool = False,
+    fresh_date: str | None = None,
 ) -> list:
     resp = fetch_kline_response_sync(
         symbol,
@@ -55,6 +60,7 @@ def fetch_klines_sync(
         interval=interval,
         cache_ttl_sec=cache_ttl_sec,
         refresh_intraday=refresh_intraday,
+        fresh_date=fresh_date,
     )
     if not resp.success:
         return []

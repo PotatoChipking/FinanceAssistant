@@ -84,7 +84,8 @@ class TencentKlineProvider(KlineProvider):
         if req.market == "US" and len(klines) < max(10, min(days, 30)):
             return ProviderResponse(success=False, error="tencent US daily data insufficient")
         if req.market in {"CN", "HK"}:
-            need_fallback = days >= 500 or len(klines) < max(120, int(days * 0.6))
+            # 按实际请求的条数判断：日线缓存只补最近 30 条时，不能再要求至少 120 条
+            need_fallback = days >= 500 or len(klines) < min(120, max(1, int(days * 0.6)))
             if need_fallback:
                 return ProviderResponse(success=False, error="tencent daily data insufficient")
 

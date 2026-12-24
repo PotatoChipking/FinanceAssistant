@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import time
 from datetime import date, datetime, timedelta
 
 from sqlalchemy import create_engine
@@ -7,11 +9,18 @@ from sqlalchemy.orm import sessionmaker
 
 from src.core import breakout_validity_scanner
 from src.core.breakout_strength import rank_breakout_strength
+from src.core.breakout_validity_scheduler import BreakoutValidityScheduler
+from src.core.providers.base import ProviderResponse
 from src.core.signals.breakout_validity import BreakoutValidityResult
 from src.core.strong_b_paper import CN_TZ, STRONG_B_CODE
 from src.web.api.breakout import b_watchlist
 from src.web.database import Base
 from src.web.models import StrategySignalRun
+
+
+def _responses(klines):
+    """把返回日线列表的假函数包装成数据源响应。"""
+    return lambda symbol, *args, **kwargs: ProviderResponse(success=True, data=klines(symbol, *args, **kwargs))
 
 
 def test_scan_reports_missing_market_data_instead_of_zero_matches(tmp_path, monkeypatch):
@@ -22,7 +31,9 @@ def test_scan_reports_missing_market_data_instead_of_zero_matches(tmp_path, monk
         {"symbol": "600001", "name": "样本一"},
         {"symbol": "600002", "name": "样本二"},
     ])
-    monkeypatch.setattr(breakout_validity_scanner, "_evaluate", lambda symbol, params: None)
+    monkeypatch.setattr(breakout_validity_scanner, "_evaluate",
+                        lambda symbol, params, **kwargs: breakout_validity_scanner.REASON_REFUSED)
+    monkeypatch.setattr(breakout_validity_scanner, "cn_sessions", lambda day: (day.isoformat(),))
 
     summary = breakout_validity_scanner.scan_market()
 
@@ -31,6 +42,8 @@ def test_scan_reports_missing_market_data_instead_of_zero_matches(tmp_path, monk
     assert summary["evaluated"] == 0
     assert summary["data_unavailable"] == 2
     assert summary["valid_active"] == 0
+    assert summary["failures"] == {breakout_validity_scanner.REASON_REFUSED: 2}
+    assert summary["reliable"] is False
 
 
 def test_scan_to_b_watchlist_includes_every_b_and_keeps_the_existing_action(tmp_path, monkeypatch):
@@ -72,7 +85,7 @@ def test_scan_to_b_watchlist_includes_every_b_and_keeps_the_existing_action(tmp_
             d0_date=d0, d0_index=21, g0=100, close=102, stop_loss=97, target_price=115,
         )
 
-    monkeypatch.setattr(breakout_validity_scanner, "fetch_klines_sync", fake_klines)
+    monkeypatch.setattr(breakout_validity_scanner, "fetch_kline_response_sync", _responses(fake_klines))
     monkeypatch.setattr(breakout_validity_scanner, "compute_breakout_validity", fake_compute)
     summary = breakout_validity_scanner.scan_market()
     assert (summary["valid_active"], summary["b_candidates"], summary["strong_b"]) == (4, 3, 1)
@@ -109,10 +122,10 @@ def test_scan_to_b_watchlist_includes_every_b_and_keeps_the_existing_action(tmp_
     # but it cannot create a second opening order for the same breakout.
     actual_klines = fake_klines
     monkeypatch.setattr(
-        breakout_validity_scanner, "fetch_klines_sync",
-        lambda symbol, *args, **kwargs: [
+        breakout_validity_scanner, "fetch_kline_response_sync",
+        _responses(lambda symbol, *args, **kwargs: [
             *actual_klines(symbol), {"date": calendar[25], "close": 102, "volume": 1000, "symbol": symbol},
-        ],
+        ]),
     )
     monkeypatch.setattr(breakout_validity_scanner, "_today", lambda: calendar[25])
     monkeypatch.setattr(breakout_validity_scanner, "_cn_now",
@@ -165,7 +178,8 @@ def test_manual_preview_uses_closed_bars_and_does_not_write_signals(monkeypatch)
     def reject(*args):
         raise AssertionError("预览不应生成模拟盘信号")
 
-    monkeypatch.setattr(breakout_validity_scanner, "fetch_klines_sync", lambda symbol, *_args, **kw: klines(symbol, **kw))
+    monkeypatch.setattr(breakout_validity_scanner, "fetch_kline_response_sync",
+                        _responses(lambda symbol, *_args, **kw: klines(symbol)))
     monkeypatch.setattr(breakout_validity_scanner, "compute_breakout_validity", evaluate)
     monkeypatch.setattr(breakout_validity_scanner, "SessionLocal", reject)
     monkeypatch.setattr(breakout_validity_scanner, "cn_sessions", reject)
@@ -175,3 +189,113 @@ def test_manual_preview_uses_closed_bars_and_does_not_write_signals(monkeypatch)
     assert [item["symbol"] for item in result["items"]] == ["600001"]
     assert result["status"] == "ok"
     assert steps == [(0, 2), (2, 2)]
+
+
+def _stub_scan(tmp_path, monkeypatch, count, fetch):
+    """收盘后扫描 count 只股票，日线由 fetch 提供。"""
+    engine = create_engine(f"sqlite:///{tmp_path / 'coverage.db'}")
+    Base.metadata.create_all(engine)
+    monkeypatch.setattr(breakout_validity_scanner, "SessionLocal", sessionmaker(bind=engine))
+    monkeypatch.setattr(breakout_validity_scanner, "build_universe", lambda: [
+        {"symbol": f"60{i:04}", "name": f"样本{i}"} for i in range(count)
+    ])
+    monkeypatch.setattr(breakout_validity_scanner, "_cn_now",
+                        lambda: datetime(2026, 12, 24, 15, 20, tzinfo=CN_TZ))
+    monkeypatch.setattr(breakout_validity_scanner, "cn_sessions",
+                        lambda day: ("2026-12-23", "2026-12-24", "2026-12-25"))
+    monkeypatch.setattr(breakout_validity_scanner, "fetch_kline_response_sync", fetch)
+    monkeypatch.setattr(breakout_validity_scanner, "compute_breakout_validity",
+                        lambda rows, **kwargs: BreakoutValidityResult("valid_active", paths={"A": True}, close=10))
+
+
+def test_scan_stops_early_when_sources_keep_failing(tmp_path, monkeypatch):
+    """数据源连续失败时提前停止，并按原因计数"""
+    calls = []
+
+    def refused(symbol, *args, **kwargs):
+        calls.append(symbol)
+        time.sleep(0.002)  # 真实请求有耗时，否则会在统计开始前就全部跑完
+        return ProviderResponse(success=False, error="empty data",
+                                attempts=("tencent: tencent HTTP 501", "eastmoney: empty data"))
+
+    _stub_scan(tmp_path, monkeypatch, 2000, refused)
+    summary = breakout_validity_scanner.scan_market()
+
+    assert summary["stopped_early"] is True
+    assert len(calls) < 2000
+    assert summary["failures"][breakout_validity_scanner.REASON_REFUSED] == len(calls)
+    assert summary["failures"][breakout_validity_scanner.REASON_STOPPED] == 2000 - len(calls)
+    title, content = breakout_validity_scanner.coverage_alert({"scan": summary, "monitor": {"no_data": ["600001"]}})
+    assert title == "突破扫描数据不全"
+    assert "主板 2000 只里，只有 0 只" in content
+    assert "腾讯拒绝请求" in content
+    assert "600001" in content
+
+
+def test_scan_requires_closed_bar_and_never_signals_on_old_prices(tmp_path, monkeypatch):
+    """旧日线不发今天的信号；少量停牌不影响可信度，大面积没更新则不可信"""
+    requested = set()
+
+    def fetch(stale_below):
+        def _fetch(symbol, *args, **kwargs):
+            requested.add(kwargs["fresh_date"])
+            day = "2026-12-23" if int(symbol[-4:]) < stale_below else "2026-12-24"
+            return ProviderResponse(success=True, data=[{"date": day, "close": 10, "volume": 100}])
+        return _fetch
+
+    _stub_scan(tmp_path, monkeypatch, 20, fetch(1))
+    summary = breakout_validity_scanner.scan_market()
+    assert requested == {"2026-12-24"}
+    assert (summary["evaluated"], summary["fresh"], summary["not_fresh"]) == (20, 19, 1)
+    assert summary["valid_active"] == 19
+    assert summary["status"] == "ok"
+    assert breakout_validity_scanner.coverage_alert({"scan": summary, "monitor": {"no_data": []}}) is None
+
+    monkeypatch.setattr(breakout_validity_scanner, "fetch_kline_response_sync", fetch(20))
+    summary = breakout_validity_scanner.scan_market()
+    assert summary["valid_active"] == 0
+    assert summary["status"] == "partial"
+    assert breakout_validity_scanner.coverage_alert({"scan": summary, "monitor": {"no_data": []}})
+
+
+def test_expected_bar_date_handles_open_hours_holidays_and_missing_calendar(monkeypatch):
+    """盘中看上一交易日，节假日看节前，日历不可用按工作日推算"""
+    monkeypatch.setattr(breakout_validity_scanner, "cn_sessions",
+                        lambda day: ("2026-12-30", "2026-12-31", "2027-01-04"))
+    expected = breakout_validity_scanner.expected_bar_date
+    assert expected(datetime(2026, 12, 31, 15, 20, tzinfo=CN_TZ)) == "2026-12-31"
+    assert expected(datetime(2026, 12, 31, 14, 0, tzinfo=CN_TZ)) == "2026-12-30"
+    assert expected(datetime(2027, 1, 1, 15, 20, tzinfo=CN_TZ)) == "2026-12-31"
+
+    def unavailable(day):
+        raise ValueError("日历不可用")
+
+    monkeypatch.setattr(breakout_validity_scanner, "cn_sessions", unavailable)
+    assert expected(datetime(2026, 12, 28, 9, 0, tzinfo=CN_TZ)) == "2026-12-25"
+
+
+def test_daily_job_pushes_alert_when_unreliable_or_crashed(monkeypatch):
+    """数据不全或任务出错都会推送提醒，数据正常不打扰"""
+    from src.core import breakout_validity_scheduler as module
+
+    sent = []
+
+    async def push(title, content):
+        sent.append(title)
+        return True, ""
+
+    monkeypatch.setattr(module, "push", push)
+    scan = {"universe": 100, "fresh": 3, "expected_date": "2026-12-24", "valid_active": 0,
+            "failures": {}, "not_fresh": 0, "reliable": False}
+    job = BreakoutValidityScheduler()
+    monkeypatch.setattr(module, "run_daily", lambda: {"scan": scan, "monitor": {"no_data": []}})
+    asyncio.run(job._daily_job())
+    scan["reliable"] = True
+    asyncio.run(job._daily_job())
+
+    def crash():
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(module, "run_daily", crash)
+    asyncio.run(job._daily_job())
+    assert sent == ["突破扫描数据不全", "突破扫描没有完成"]

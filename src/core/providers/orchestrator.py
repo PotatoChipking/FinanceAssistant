@@ -255,6 +255,7 @@ class Orchestrator:
             )
 
         last_err = ""
+        attempts: list[str] = []
         attempted = 0
         for name, config in sources:
             instance = self._instances.get(name)
@@ -271,6 +272,7 @@ class Orchestrator:
                 latency_ms = int((time.monotonic() - t0) * 1000)
                 self._record(name, success=False, latency_ms=latency_ms, error=str(e))
                 last_err = str(e)
+                attempts.append(f"{name}: {e}")
                 logger.warning(
                     f"[orchestrator/{self.source_type}] provider={name} raised: {e}"
                 )
@@ -289,11 +291,12 @@ class Orchestrator:
             err = resp.error or ("empty data" if resp.is_empty else "unknown")
             self._record(name, success=False, latency_ms=latency_ms, error=err)
             last_err = err
+            attempts.append(f"{name}: {err}")
 
         if attempted == 0:
             return ProviderResponse(success=False, error=self._no_capable_provider_error(req))
         return ProviderResponse(
-            success=False, error=last_err or "all providers failed"
+            success=False, error=last_err or "all providers failed", attempts=tuple(attempts)
         )
 
 
@@ -350,6 +353,7 @@ class KlineOrchestrator(Orchestrator):
 
             symbol = req.symbols[0]
             days = max(1, int(_extra(req, "days", 60) or 60))
+            fresh_date = _extra(req, "fresh_date")
 
             from src.core.stock_kline_cache import (
                 calculate_increment_days,
@@ -362,6 +366,7 @@ class KlineOrchestrator(Orchestrator):
                 req.market,
                 symbol,
                 days=days,
+                fresh_date=fresh_date,
             )
             if complete:
                 resp = ProviderResponse(success=True, data=cached_rows, provider="sqlite")

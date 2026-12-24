@@ -45,6 +45,7 @@ class ProviderResponse:
     provider: str = ""
     latency_ms: int = 0
     partial: bool = False  # 预留:部分成功(N 个 symbol 拿到 M 个)
+    attempts: tuple[str, ...] = ()  # 全部失败时各 provider 的 "名称: 原因",由 Orchestrator 填写
 
     @property
     def is_empty(self) -> bool:
