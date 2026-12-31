@@ -381,3 +381,32 @@ def test_old_package_early_phase_has_no_message(db, monkeypatch):
     clock["now"] = datetime(2026, 12, 22, 15, 5)
     asyncio.run(core.run_phase("close"))
     assert "逐票结果" in sent[0]
+
+
+@pytest.mark.parametrize("phase, ratio, above, sealed, thin, want", [
+    ("open10", 60, True, False, False, "封板机会较高"), ("open10", 60, False, False, False, "封板机会较高"), ("open10", 20, True, False, False, "很难封住"),
+    ("open10", 40, True, False, False, None), ("open30", 90, True, False, False, "多数能守住"), ("open30", 40, True, False, False, "守住的也少一些"),
+    ("open30", 90, False, False, False, None), ("open30", 90, True, True, False, None), ("open10", 300, True, False, True, "不比大小"),
+])
+def test_volume_hint_only_says_what_data_supports(phase, ratio, above, sealed, thin, want):
+    """中间档、已封住、10:00 不高于开盘价：只写百分比"""
+    text = core.volume_hint(phase, ratio, above, sealed, thin)
+    assert text.startswith(f"成交已到昨天的 {ratio}%")
+    assert (want in text) if want else text == f"成交已到昨天的 {ratio}%"
+    assert core.volume_hint(phase, None, above, sealed, thin) == ""
+    if not thin:
+        assert core.volume_hint(phase, ratio, above, sealed, thin, limit_up=False) == f"成交已到昨天的 {ratio}%"  # 昨天没涨停的没验过
+
+
+def test_volume_hint_reaches_messages():
+    """9:40 用新文案、10:01 用旧文案，都带上量的提示"""
+    payload = play_package()
+    q = {p["code"]: {**quote(2.0, 3.0), "early": 3.0, "early_price": 10.3, "early_amount": 6e7, "ten_amount": 9e7} for p in payload["pool"]}
+    for p in payload["pool"]:
+        p.update(opens=2, prev_amount=1e8)
+    early = core.analyze_early(payload, q)
+    early["plays"] = core.by_play(payload, "open10", early["rows"], q, {}, {})
+    assert "成交已到昨天的 60%，量大，封板机会较高" in core.compose_play_message(payload, early)[1]
+    ten = core.analyze(payload, "open30", q, {})
+    text = core.compose_message(payload, ten)[1]
+    assert "成交已到昨天的 90%，量大，多数能守住" in text and "半小时成交为" not in text

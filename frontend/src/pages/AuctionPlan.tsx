@@ -472,8 +472,8 @@ export default function AuctionPlanPage() {
                         label="竞价" value={a?.gap} tag={a?.grade}
                         note={a?.volume_ratio != null ? `${a.gap_amount ? `${(a.gap_amount / 1e8).toFixed(2)} 亿，` : ''}为昨日 ${a.volume_ratio}%${a.volume_level ? `，${a.volume_level}` : a.volume_note ? '（昨天成交很少，偏高）' : ''}` : p.band && !a ? `分档 ${p.band.join(' / ')}` : null}
                       />
-                      <Cell label="9:40" value={e?.early} tag={sinceOpen(e, 'early')} />
-                      <Cell label="10:00" value={t?.ten} tag={p.plays?.length ? sinceOpen(t, 'ten') : t?.result} note={t?.ten_ratio != null ? `量为昨日 ${t.ten_ratio}%` : null} />
+                      <Cell label="9:40" value={e?.early} tag={sinceOpen(e, 'early')} note={e?.volume_hint} />
+                      <Cell label="10:00" value={t?.ten} tag={p.plays?.length ? sinceOpen(t, 'ten') : t?.result} note={t?.volume_hint ?? (t?.ten_ratio != null ? `量为昨日 ${t.ten_ratio}%` : null)} />
                       <Cell label="收盘" value={c?.ret} tag={c?.promoted ? '晋级' : null} />
                     </div>
                     <div className="min-w-0">

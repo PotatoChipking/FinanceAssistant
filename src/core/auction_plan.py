@@ -34,6 +34,7 @@ BOARD_BATCH = 800  # 一次多取，少发请求：全市场只要 6 次，免�
 CHASE = 6.0  # 高开 6% 以上记"不追"，与复盘结算一致
 BOARD_LIVE = {"auction": ("0925", "0930"), "open10": ("0940", "0950"), "open30": ("1000", "1011"), "close": ("1500", "2400")}  # 报价只在这段时间里算当时的
 PUSH_BY_PLAY = False  # 9:26、10:01 换成按打法的新文案：核对过竞价封单再打开（2026-12-31 用户定）
+VOLUME_EDGES = {"open10": (32, 53), "open30": (52, 84)}  # 到当时的成交占昨天全天 %，2026 年抽样 900 笔的三分位
 PLAY_ONLY = ("open10", "close")  # 这两次本来没有推送，直接用新文案（2026-12-31 用户定：四个时段都发）
 PHASES = {"auction": "9:26 竞价", "open10": "9:40 早盘", "open30": "10:01 早盘", "close": "收盘结算"}
 READY_AT = {"auction": "0925", "open10": "0940", "open30": "1000", "close": "1500"}
@@ -186,6 +187,7 @@ def parse_minute(payload: dict, symbol: str) -> dict:
         "gap_amount": first[1] if first else float(quote[37]) * 10_000 if "0925" <= stamp[8:12] < "0930" else None,
         "early": pct(early[0]) if early else None,
         "early_price": early[0] if early else None,
+        "early_amount": early[1] if early else None,
         "ten": pct(ten[0]) if ten else None,
         "ten_price": ten[0] if ten else None,
         "ten_amount": ten[1] if ten else None,
@@ -273,6 +275,7 @@ def fill_quotes(quotes: dict[str, dict], codes: list[str], phase: str, day: str,
         for key, at in (("early", "open10"), ("ten", "open30"), ("last", "close")):
             row[key], row[f"{key}_price"] = (pct(q["price"]), q["price"]) if phase == at else (None, None)
         row["ten_amount"] = q["amount"] if phase == "open30" else None
+        row["early_amount"] = q["amount"] if phase == "open10" else None
         out[code] = row
     return out
 
@@ -503,12 +506,12 @@ def by_play(payload: dict, phase: str, rows: list[dict], quotes: dict, board: di
         if a:
             t["anchor"] = {"name": p["anchor"]["name"], "pct": round((a["price"] / a["prev_close"] - 1) * 100, 1)}
         if phase == "open10":
-            t.update(early=r.get("early"), sealed=r.get("sealed"))
+            t.update(early=r.get("early"), sealed=r.get("sealed"), volume=r.get("volume_hint"))
         elif phase != "auction":
             sealed = r.get("sealed")
             if phase == "close":  # 收盘看收盘价封没封住，不是 10:00 的
                 sealed = at_limit(q.get("last_price"), q["prev_close"], p["limit"]) if q.get("prev_close") else None
-            t.update(ten=r.get("ten"), sealed=sealed, ret=r.get("ret"))
+            t.update(ten=r.get("ten"), sealed=sealed, ret=r.get("ret"), volume=r.get("volume_hint") if phase == "open30" else None)
         tickets.append(t)
     held = []
     for h in payload.get("holdings") or []:
@@ -537,7 +540,7 @@ def analyze(payload: dict, phase: str, quotes: dict[str, dict], earlier: dict[st
         row = {
             "code": item["code"], "name": item["name"], "board": item.get("board"), "role": item.get("role"), "identity": item["identity"],
             "gap": gap, "gap_price": q.get("gap_price"), "gap_amount": q.get("gap_amount"), "grade": g, "volume_ratio": ratio(q.get("gap_amount")),
-            "volume_note": "昨日封死、成交很少，比值天然偏高" if item.get("opens") == 0 and (prev_amount or 0) < THIN_AMOUNT else None,
+            "volume_note": "昨日封死、成交很少，比值天然偏高" if is_thin(item) else None,
             "rate": _rate(payload, item, g),
         }
         if phase != "auction":
@@ -545,6 +548,7 @@ def analyze(payload: dict, phase: str, quotes: dict[str, dict], earlier: dict[st
             row.update(ten=ten, ten_ratio=ratio(q.get("ten_amount")), result=None)
             if ten is not None and gap is not None:
                 sealed = at_limit(q.get("ten_price"), q["prev_close"], item["limit"])
+                row["volume_hint"] = volume_hint("open30", row["ten_ratio"], ten > gap, sealed, is_thin(item), bool(item.get("board")))
                 row.update(sealed=sealed, result=judge_ten(g, gap, ten, sealed), rate=_rate(payload, item, g, "ten_up" if ten >= gap else "ten_down"))
         if phase == "close":
             last = q.get("last")
@@ -623,10 +627,8 @@ def ticket_text(r: dict, phase: str) -> list[str]:
         line = f"竞价价 {r['gap_price']:.2f} 元" if r.get("gap_price") and r["grade"] in ("强于预期", "偏强", "偏弱") else ""
         return [head, "  " + "；".join(x for x in (r.get("read"), rate, line) if x)]
     head = f"- {r['name']} {signed(r['gap'])} → {signed(r.get('ten'))}，{r.get('result') or '未判断'}"
-    if r.get("ten_ratio") is not None:
-        head += f"；半小时成交为{times(r['ten_ratio'])}"
     note = "仍封住" if r.get("sealed") else "" if r.get("ten") is None else "高于竞价价" if r["ten"] >= r["gap"] else "跌破竞价价"
-    return [head, "  " + "；".join(x for x in (note, rate) if x)]
+    return [head, "  " + "；".join(x for x in (note, r.get("volume_hint"), rate) if x)]
 
 
 def compose_message(payload: dict, result: dict) -> tuple[str, str]:
@@ -660,15 +662,41 @@ def compose_message(payload: dict, result: dict) -> tuple[str, str]:
     return title, "\n".join(lines)
 
 
+def volume_hint(phase: str, ratio: float | None, above: bool, sealed: bool, thin: bool, limit_up: bool = True) -> str:
+    """量的提示，只说抽样里看得出差别的（只验过昨天涨停的票，limit_up=False 的只写百分比）：9:40 看封板机会；10:00 站在开盘价上时看守不守得住。不改结论。"""
+    if ratio is None:
+        return ""
+    text = f"成交已到昨天的 {ratio:.0f}%"
+    if thin:
+        return text + "（昨天成交很少，不比大小）"
+    small, big = VOLUME_EDGES[phase]
+    if sealed or not limit_up or small <= ratio <= big:
+        return text
+    if phase == "open10":
+        return text + ("，量大，封板机会较高，也容易回落" if ratio > big else "，量小，很难封住")
+    if above:
+        return text + ("，量大，多数能守住" if ratio > big else "，量小，封板机会小，守住的也少一些")
+    return text
+
+
+def is_thin(item: dict) -> bool:
+    """昨天零开板又没怎么成交：占比天然偏高，没有可比性。"""
+    return item.get("opens") == 0 and (item.get("prev_amount") or 0) < THIN_AMOUNT
+
+
 def analyze_early(payload: dict, quotes: dict[str, dict]) -> dict:
     """9:40：只看比开盘价高还是低、封没封住，不下结论（2026 年抽样：和收盘方向一致 75%，10:00 为 79%）。"""
     rows = []
     for item in payload["pool"]:
         q = quotes.get(item["code"]) or {}
         gap, early = q.get("gap"), q.get("early")
+        sealed = at_limit(q.get("early_price"), q["prev_close"], item["limit"]) if early is not None else None
+        amount, prev = q.get("early_amount"), item.get("prev_amount")
+        ratio = round(amount / prev * 100, 1) if amount and prev else None
         rows.append({
             "code": item["code"], "name": item["name"], "gap": gap, "grade": grade(gap, item.get("band"), item["limit"]), "early": early,
-            "sealed": at_limit(q.get("early_price"), q["prev_close"], item["limit"]) if early is not None else None,
+            "sealed": sealed, "early_ratio": ratio,
+            "volume_hint": volume_hint("open10", ratio, early is not None and gap is not None and early > gap, bool(sealed), is_thin(item), bool(item.get("board"))),
         })
     return {"phase": "open10", "rows": rows, "missing": [r["name"] for r in rows if r["early"] is None]}
 
@@ -703,6 +731,8 @@ def compose_play_message(payload: dict, result: dict) -> tuple[str, str]:
         if phase == "close" and since is not None:
             move = t["register"].replace("会登记", "已登记") + (f"，{move}" if t["register"].startswith("会登记") else "")
         tail = [t["register"] if phase == "auction" else move]
+        if t.get("volume"):
+            tail.append(t["volume"])
         if phase == "auction" and t["grade"]:
             tail.append(f"竞价{t['grade']}")
         if t.get("anchor"):

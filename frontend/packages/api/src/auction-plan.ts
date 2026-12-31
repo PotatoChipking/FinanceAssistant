@@ -40,6 +40,8 @@ export interface AuctionRow {
   read?: string
   rate: { promote: number; n: number } | null
   early?: number | null
+  early_ratio?: number | null
+  volume_hint?: string
   ten?: number | null
   ten_ratio?: number | null
   result?: string | null
