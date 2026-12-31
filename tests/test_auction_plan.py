@@ -410,3 +410,35 @@ def test_volume_hint_reaches_messages():
     ten = core.analyze(payload, "open30", q, {})
     text = core.compose_message(payload, ten)[1]
     assert "成交已到昨天的 90%，量大，多数能守住" in text and "半小时成交为" not in text
+
+
+@pytest.mark.parametrize("value, gap, sealed, want", [(3.0, 1.0, False, "已转强"), (2.9, 1.0, False, "还没转强"), (4.0, 5.0, False, "还没转强"), (10.0, 10.0, True, "已转强"), (None, 1.0, False, None)])
+def test_turned_rule(value, gap, sealed, want):
+    """涨 3% 以上且高于开盘价，或已封住才算转强；不是分歧票的不判"""
+    assert core.turned({"diverge": True}, value, gap, sealed) == want
+    assert core.turned({}, value, gap, sealed) is None
+
+
+def test_diverge_tickets_listed_apart_in_all_four_messages(db, monkeypatch):
+    """分歧票四个时段都单列，旧文案里不重复；收盘后累计转强与没转强"""
+    clock = {"now": datetime(2026, 12, 22, 9, 20)}
+    monkeypatch.setattr(core, "now", lambda: clock["now"])
+    monkeypatch.setattr(core, "fetch_quotes", lambda codes, day: {c: {**quote(1.0, 5.0, 6.0), "early": 4.0, "early_price": 10.4} for c in codes})
+    monkeypatch.setattr(core, "fetch_board", lambda codes, day: {})
+    sent = []
+
+    async def push(title, content):
+        sent.append(content)
+        return True, ""
+
+    monkeypatch.setattr(core, "push", push)
+    raw = play_package()
+    raw["pool"].append(item("000005", board=0, band=None, plays=["新方向·分歧"], diverge=True, themes=["数据安全"]))
+    core.save_plan(json.dumps(raw), [])
+    for phase, at in (("auction", (9, 26)), ("open10", (9, 41)), ("open30", (10, 1)), ("close", (15, 5))):
+        clock["now"] = datetime(2026, 12, 22, *at)
+        assert asyncio.run(core.run_phase(phase))["status"] == "ok"
+    assert len(sent) == 4 and all(m.count("票000005") == 1 and core.DIVERGE_HEAD in m for m in sent)
+    assert "新方向·分歧｜票000005 +1.0%：会登记，开盘价 10.10" in sent[0]
+    assert "新方向·分歧｜票000005 +4.0%：已转强；比开盘价 +3.0%" in sent[1] and "已转强" in sent[2]
+    assert core.stats()["turn"] == [{"name": "已转强", "n": 1, "mean": 1.92}]

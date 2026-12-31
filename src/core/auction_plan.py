@@ -27,7 +27,8 @@ logger = logging.getLogger(__name__)
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 SCHEMA = "panwatch-handoff/1"
-MAX_POOL = 15
+MAX_POOL = 30
+TURN_PCT = 3.0  # 分歧票算转强：涨 3% 以上且高于开盘价，或已封住（2026-12-31 试算时先定的，没调过）
 MINUTE_URL = "https://web.ifzq.gtimg.cn/appstock/app/minute/query"
 BOARD_URL = "https://qt.gtimg.cn/q="
 BOARD_BATCH = 800  # 一次多取，少发请求：全市场只要 6 次，免得被腾讯限流
@@ -502,7 +503,7 @@ def by_play(payload: dict, phase: str, rows: list[dict], quotes: dict, board: di
         r, q = index[p["code"]], quotes.get(p["code"]) or {}
         a = board.get((p.get("anchor") or {}).get("code", ""))
         t = {"code": p["code"], "name": p["name"], "plays": p["plays"], "themes": p.get("themes") or [], "news": p.get("news"), "gap": r["gap"], "grade": r["grade"],
-             "register": register_text(r["gap"], q.get("gap_price"), q.get("prev_close"), p["limit"])}
+             "register": register_text(r["gap"], q.get("gap_price"), q.get("prev_close"), p["limit"]), "diverge": bool(p.get("diverge")), "turn": r.get("turn")}
         if a:
             t["anchor"] = {"name": p["anchor"]["name"], "pct": round((a["price"] / a["prev_close"] - 1) * 100, 1)}
         if phase == "open10":
@@ -541,7 +542,7 @@ def analyze(payload: dict, phase: str, quotes: dict[str, dict], earlier: dict[st
             "code": item["code"], "name": item["name"], "board": item.get("board"), "role": item.get("role"), "identity": item["identity"],
             "gap": gap, "gap_price": q.get("gap_price"), "gap_amount": q.get("gap_amount"), "grade": g, "volume_ratio": ratio(q.get("gap_amount")),
             "volume_note": "昨日封死、成交很少，比值天然偏高" if is_thin(item) else None,
-            "rate": _rate(payload, item, g),
+            "rate": _rate(payload, item, g), "diverge": bool(item.get("diverge")),
         }
         if phase != "auction":
             ten = q.get("ten")
@@ -549,6 +550,7 @@ def analyze(payload: dict, phase: str, quotes: dict[str, dict], earlier: dict[st
             if ten is not None and gap is not None:
                 sealed = at_limit(q.get("ten_price"), q["prev_close"], item["limit"])
                 row["volume_hint"] = volume_hint("open30", row["ten_ratio"], ten > gap, sealed, is_thin(item), bool(item.get("board")))
+                row["turn"] = turned(item, ten, gap, sealed)
                 row.update(sealed=sealed, result=judge_ten(g, gap, ten, sealed), rate=_rate(payload, item, g, "ten_up" if ten >= gap else "ten_down"))
         if phase == "close":
             last = q.get("last")
@@ -652,6 +654,8 @@ def compose_message(payload: dict, result: dict) -> tuple[str, str]:
         lines.append(f"大盘剧本：{'暂落在「' + s['landed'] + '」，' if s['landed'] else ''}{s['note']}")
     groups: dict[str, list[dict]] = {}
     for r in result["rows"]:
+        if r.get("diverge"):
+            continue  # 分歧票单列在后面
         groups.setdefault("逐票结果" if phase == "close" else r["advice"], []).append(r)
     for head, rows in groups.items():
         lines += ["", f"{head}："]
@@ -679,6 +683,13 @@ def volume_hint(phase: str, ratio: float | None, above: bool, sealed: bool, thin
     return text
 
 
+def turned(item: dict, value: float | None, gap: float | None, sealed: bool) -> str | None:
+    """昨天分歧的做新票今天转没转强；其他票不判。"""
+    if not item.get("diverge") or value is None or gap is None:
+        return None
+    return "已转强" if sealed or (value >= TURN_PCT and value > gap) else "还没转强"
+
+
 def is_thin(item: dict) -> bool:
     """昨天零开板又没怎么成交：占比天然偏高，没有可比性。"""
     return item.get("opens") == 0 and (item.get("prev_amount") or 0) < THIN_AMOUNT
@@ -695,10 +706,33 @@ def analyze_early(payload: dict, quotes: dict[str, dict]) -> dict:
         ratio = round(amount / prev * 100, 1) if amount and prev else None
         rows.append({
             "code": item["code"], "name": item["name"], "gap": gap, "grade": grade(gap, item.get("band"), item["limit"]), "early": early,
-            "sealed": sealed, "early_ratio": ratio,
+            "sealed": sealed, "early_ratio": ratio, "turn": turned(item, early, gap, bool(sealed)),
             "volume_hint": volume_hint("open10", ratio, early is not None and gap is not None and early > gap, bool(sealed), is_thin(item), bool(item.get("board"))),
         })
     return {"phase": "open10", "rows": rows, "missing": [r["name"] for r in rows if r["early"] is None]}
+
+
+DIVERGE_HEAD = "做新的分歧（登记过的首板，昨天没封住）："
+
+
+def play_line(t: dict, phase: str) -> str:
+    """按打法的一只票一行。"""
+    now_ = t["gap"] if phase == "auction" else t.get({"open10": "early", "open30": "ten", "close": "ret"}[phase])
+    since = None if now_ is None or t["gap"] is None else round(((1 + now_ / 100) / (1 + t["gap"] / 100) - 1) * 100, 1)
+    move = "" if since is None else "封住" if t.get("sealed") else f"比开盘价 {since:+.1f}%"
+    if phase == "close" and since is not None:
+        move = t["register"].replace("会登记", "已登记") + (f"，{move}" if t["register"].startswith("会登记") else "")
+    tail = [t.get("turn"), t["register"] if phase == "auction" else move]
+    if t.get("volume"):
+        tail.append(t["volume"])
+    if phase == "auction" and t["grade"]:
+        tail.append(f"竞价{t['grade']}")
+    if t.get("anchor"):
+        tail.append(f"老龙头{t['anchor']['name']} {signed(t['anchor']['pct'])}")
+    if t.get("news") and phase == "auction":
+        tail.append(f"新说法核实：{t['news']}")
+    text = "；".join(x for x in tail if x)
+    return f"- {'、'.join(t['plays'])}｜{t['name']} {signed(now_)}" + (f"：{text}" if text else "")
 
 
 def compose_play_message(payload: dict, result: dict) -> tuple[str, str]:
@@ -723,25 +757,12 @@ def compose_play_message(payload: dict, result: dict) -> tuple[str, str]:
             lines.append(f"- {g['theme']}（昨天 {g['before']} 只涨停）{head}{also}：{names}" + (f"；登记的票：{'、'.join(g['mine'])}" if g["mine"] else ""))
         else:
             lines.append(f"- {g['theme']}：竞价封死 {len(g['rows'])} 只，{'收盘' if phase == 'close' else '现在'}还封着 {g['still']} 只")
-    lines += ["", "今天登记的票："]
-    for t in plays["tickets"]:
-        now_ = t["gap"] if phase == "auction" else t.get({"open10": "early", "open30": "ten", "close": "ret"}[phase])
-        since = None if now_ is None or t["gap"] is None else round(((1 + now_ / 100) / (1 + t["gap"] / 100) - 1) * 100, 1)
-        move = "" if since is None else "封住" if t.get("sealed") else f"比开盘价 {since:+.1f}%"
-        if phase == "close" and since is not None:
-            move = t["register"].replace("会登记", "已登记") + (f"，{move}" if t["register"].startswith("会登记") else "")
-        tail = [t["register"] if phase == "auction" else move]
-        if t.get("volume"):
-            tail.append(t["volume"])
-        if phase == "auction" and t["grade"]:
-            tail.append(f"竞价{t['grade']}")
-        if t.get("anchor"):
-            tail.append(f"老龙头{t['anchor']['name']} {signed(t['anchor']['pct'])}")
-        if t.get("news") and phase == "auction":
-            tail.append(f"新说法核实：{t['news']}")
-        lines.append(f"- {'、'.join(t['plays'])}｜{t['name']} {signed(now_)}：" + "；".join(x for x in tail if x))
-    if not plays["tickets"]:
+    fresh, split = [t for t in plays["tickets"] if not t.get("diverge")], [t for t in plays["tickets"] if t.get("diverge")]
+    lines += ["", "今天登记的票："] + [play_line(t, phase) for t in fresh]
+    if not fresh:
         lines.append("- 没有")
+    if split:
+        lines += ["", DIVERGE_HEAD] + [play_line(t, phase) for t in split]
     if plays["holdings"]:
         lines += ["", "还拿着的票："]
         lines += [f"- {h['play']}｜{h['name']} 买入价 {h['price']:.2f}，到昨天 {signed(h['gain'])}，今天 {signed(h['pct'])}：{h['rule']}" for h in plays["holdings"]]
@@ -901,6 +922,8 @@ async def run_phase(phase: str, *, target_date: str | None = None, notify: bool 
             play_title, plays["message"] = compose_play_message(payload, result)
             if PUSH_BY_PLAY or phase in PLAY_ONLY:
                 title, message = play_title, plays["message"]
+            elif any(t["diverge"] for t in plays["tickets"]):  # 旧文案里没有分歧票，接在后面
+                message += "\n\n" + "\n".join([DIVERGE_HEAD] + [play_line(t, phase) for t in plays["tickets"] if t["diverge"]])
         db = SessionLocal()
         try:
             snap = AuctionSnapshot(plan_id=plan_id, phase=phase, taken_at=current, result=result, message=message)
@@ -958,6 +981,12 @@ def stats() -> dict:
                 total += 1
                 hit += (before["spread"] > 0) == (after["spread"] - before["spread"] > 0)
         rival[phase] = {"hit": hit, "n": total}
+    turn: dict[str, list[float]] = {}  # 分歧票 9:40 转没转强，从那时到收盘各涨多少
+    for plan_id in plans:
+        end = {r["code"]: r.get("ret") for r in (others.get((plan_id, "close")) or {}).get("rows", [])}
+        for r in (others.get((plan_id, "open10")) or {}).get("rows", []):
+            if r.get("turn") and end.get(r["code"]) is not None:
+                turn.setdefault(r["turn"], []).append(((1 + end[r["code"]] / 100) / (1 + r["early"] / 100) - 1) * 100)
     early = {}
     for phase, key in (("open10", "early"), ("open30", "ten")):  # 当时比开盘价高还是低，和收盘一不一致
         hit = total = 0
@@ -971,6 +1000,7 @@ def stats() -> dict:
         early[phase] = {"hit": hit, "n": total}
     return {
         "early": early,
+        "turn": [{"name": k, "n": len(v), "mean": round(sum(v) / len(v), 2)} for k, v in turn.items()],
         "days": len(closes),
         "grades": table("grade", ("一字", "强于预期", "偏强", "偏弱", "弱于预期")),
         "results": table("result", ("维持强", "转强", "下调", "放弃", "转弱")),

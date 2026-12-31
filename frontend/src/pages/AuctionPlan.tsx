@@ -19,7 +19,7 @@ const PHASES: Array<{ key: AuctionPhase; label: string }> = [
   { key: 'close', label: '15:05 结算' },
 ]
 
-const STRONG = new Set(['可能加强', '一字', '强于预期', '偏强', '维持强', '转强', '晋级'])
+const STRONG = new Set(['可能加强', '已转强', '一字', '强于预期', '偏强', '维持强', '转强', '晋级'])
 const WEAK = new Set(['弱于预期', '放弃', '下调', '转弱'])
 
 const pct = (v: number | null | undefined, digits = 1) => (v == null ? '--' : `${v >= 0 ? '+' : ''}${v.toFixed(digits)}%`)
@@ -255,6 +255,11 @@ function StatsPanel({ stats }: { stats: AuctionStats }) {
           会登记上的票，从开盘到当天收盘：{stats.plays.map(p => `${p.play}·竞价${p.grade} ${p.n} 只 ${pct(p.mean, 2)}`).join('；')}
         </p>
       ) : null}
+      {stats.turn?.length ? (
+        <p className="text-[12px] text-foreground">
+          做新的分歧票，从 9:40 到当天收盘：{stats.turn.map(x => `${x.name} ${x.n} 只 ${pct(x.mean, 2)}`).join('；')}
+        </p>
+      ) : null}
       {stats.early?.open10.n ? (
         <p className="text-[12px] text-foreground">
           比开盘价高还是低，和收盘一致的：9:40 {stats.early.open10.hit}/{stats.early.open10.n}，10:00 {stats.early.open30.hit}/{stats.early.open30.n}
@@ -472,8 +477,8 @@ export default function AuctionPlanPage() {
                         label="竞价" value={a?.gap} tag={a?.grade}
                         note={a?.volume_ratio != null ? `${a.gap_amount ? `${(a.gap_amount / 1e8).toFixed(2)} 亿，` : ''}为昨日 ${a.volume_ratio}%${a.volume_level ? `，${a.volume_level}` : a.volume_note ? '（昨天成交很少，偏高）' : ''}` : p.band && !a ? `分档 ${p.band.join(' / ')}` : null}
                       />
-                      <Cell label="9:40" value={e?.early} tag={sinceOpen(e, 'early')} note={e?.volume_hint} />
-                      <Cell label="10:00" value={t?.ten} tag={p.plays?.length ? sinceOpen(t, 'ten') : t?.result} note={t?.volume_hint ?? (t?.ten_ratio != null ? `量为昨日 ${t.ten_ratio}%` : null)} />
+                      <Cell label="9:40" value={e?.early} tag={e?.turn || sinceOpen(e, 'early')} note={e?.volume_hint} />
+                      <Cell label="10:00" value={t?.ten} tag={t?.turn || p.plays?.length ? t?.turn || sinceOpen(t, 'ten') : t?.result} note={t?.volume_hint ?? (t?.ten_ratio != null ? `量为昨日 ${t.ten_ratio}%` : null)} />
                       <Cell label="收盘" value={c?.ret} tag={c?.promoted ? '晋级' : null} />
                     </div>
                     <div className="min-w-0">

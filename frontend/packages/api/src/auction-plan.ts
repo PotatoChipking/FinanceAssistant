@@ -14,6 +14,8 @@ export interface AuctionTicket {
   band: [number, number, number] | null
   base: number | null
   plays?: string[]
+  /** 做新首板昨天没封住，今天看转不转强 */
+  diverge?: boolean
 }
 
 export interface AuctionHandoff {
@@ -42,6 +44,7 @@ export interface AuctionRow {
   early?: number | null
   early_ratio?: number | null
   volume_hint?: string
+  turn?: '已转强' | '还没转强' | null
   ten?: number | null
   ten_ratio?: number | null
   result?: string | null
@@ -122,6 +125,7 @@ export interface AuctionStats {
   rival: Record<'auction' | 'open30', { hit: number; n: number }>
   plays?: Array<{ play: string; grade: string; n: number; mean: number }>
   early?: Record<'open10' | 'open30', { hit: number; n: number }>
+  turn?: Array<{ name: string; n: number; mean: number }>
 }
 
 const post = <T>(path: string, body: unknown, timeoutMs?: number) =>
