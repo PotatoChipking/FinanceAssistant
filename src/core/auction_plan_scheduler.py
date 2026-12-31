@@ -21,7 +21,7 @@ class AuctionPlanScheduler:
         if not MARKETS[MarketCode.CN].is_trading_day():
             return
         try:
-            result = await run_phase(phase, notify=phase in ("auction", "open30"), final=final)
+            result = await run_phase(phase, final=final)
             logger.log(logging.INFO if result["status"] == "ok" else logging.DEBUG, "[竞价] %s: %s", phase, result)
         except Exception:
             logger.exception("[竞价] %s 执行异常", phase)

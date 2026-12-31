@@ -32,8 +32,9 @@ MINUTE_URL = "https://web.ifzq.gtimg.cn/appstock/app/minute/query"
 BOARD_URL = "https://qt.gtimg.cn/q="
 BOARD_BATCH = 800  # 一次多取，少发请求：全市场只要 6 次，免得被腾讯限流
 CHASE = 6.0  # 高开 6% 以上记"不追"，与复盘结算一致
-BOARD_LIVE = {"auction": ("0925", "0930"), "open10": ("0940", "0950"), "open30": ("1000", "1011")}  # 报价只在这段时间里算当时的
-PUSH_BY_PLAY = False  # 按打法的新推送：先只存不发，核对过竞价封单再打开（2026-12-31 用户定）
+BOARD_LIVE = {"auction": ("0925", "0930"), "open10": ("0940", "0950"), "open30": ("1000", "1011"), "close": ("1500", "2400")}  # 报价只在这段时间里算当时的
+PUSH_BY_PLAY = False  # 9:26、10:01 换成按打法的新文案：核对过竞价封单再打开（2026-12-31 用户定）
+PLAY_ONLY = ("open10", "close")  # 这两次本来没有推送，直接用新文案（2026-12-31 用户定：四个时段都发）
 PHASES = {"auction": "9:26 竞价", "open10": "9:40 早盘", "open30": "10:01 早盘", "close": "收盘结算"}
 READY_AT = {"auction": "0925", "open10": "0940", "open30": "1000", "close": "1500"}
 IDENTITIES = ("可试错", "风向标", "只观察")
@@ -258,7 +259,7 @@ def fetch_board(codes: list[str], target_date: str) -> dict[str, dict]:
 
 def fill_quotes(quotes: dict[str, dict], codes: list[str], phase: str, day: str, current: datetime) -> dict[str, dict]:
     """分时接口取不到的票，用批量报价补当时的价格；不是当时就不补。"""
-    start, end = BOARD_LIVE.get(phase, ("1500", "2359"))
+    start, end = BOARD_LIVE[phase]
     missing = [c for c in codes if c not in quotes]
     if not missing or day != current.date().isoformat() or not start <= current.strftime("%H%M") < end:
         return quotes
@@ -504,7 +505,10 @@ def by_play(payload: dict, phase: str, rows: list[dict], quotes: dict, board: di
         if phase == "open10":
             t.update(early=r.get("early"), sealed=r.get("sealed"))
         elif phase != "auction":
-            t.update(ten=r.get("ten"), sealed=r.get("sealed"), ret=r.get("ret"))
+            sealed = r.get("sealed")
+            if phase == "close":  # 收盘看收盘价封没封住，不是 10:00 的
+                sealed = at_limit(q.get("last_price"), q["prev_close"], p["limit"]) if q.get("prev_close") else None
+            t.update(ten=r.get("ten"), sealed=sealed, ret=r.get("ret"))
         tickets.append(t)
     held = []
     for h in payload.get("holdings") or []:
@@ -675,10 +679,11 @@ def compose_play_message(payload: dict, result: dict) -> tuple[str, str]:
     title = f"{PHASES[phase]}｜{payload['target_date'][5:]}"
     lines = [f"{state['label']}｜系统仓位 {state['cap']}"]
     signals = plays.get("signals")
-    lines += ["", "板块（新票竞价封死）："]
-    if signals is None:
+    if phase == "auction" or signals:
+        lines += ["", "板块（新票竞价封死）："]
+    if signals is None and phase == "auction":
         lines.append(f"- {plays.get('note') or '没有取到全市场报价，不判断'}")
-    elif not signals["groups"]:
+    elif signals and not signals["groups"]:
         lines.append("- 今天没有新票竞价封死" if phase == "auction" else "- 竞价时没有新票封死")
     for g in (signals or {}).get("groups", [])[:4]:
         if phase == "auction":
@@ -689,17 +694,20 @@ def compose_play_message(payload: dict, result: dict) -> tuple[str, str]:
             also = "，也沾" + "、".join(f"{x['theme']}（昨天 {x['before']} 只）" for x in g["also"]) if g["also"] else ""
             lines.append(f"- {g['theme']}（昨天 {g['before']} 只涨停）{head}{also}：{names}" + (f"；登记的票：{'、'.join(g['mine'])}" if g["mine"] else ""))
         else:
-            lines.append(f"- {g['theme']}：竞价封死 {len(g['rows'])} 只，现在还封着 {g['still']} 只")
+            lines.append(f"- {g['theme']}：竞价封死 {len(g['rows'])} 只，{'收盘' if phase == 'close' else '现在'}还封着 {g['still']} 只")
     lines += ["", "今天登记的票："]
     for t in plays["tickets"]:
-        now_ = t["gap"] if phase == "auction" else t.get("ten")
-        move = "" if t.get("ten") is None or t["gap"] is None else "仍封住" if t.get("sealed") else "高于开盘价" if t["ten"] > t["gap"] else "低于开盘价" if t["ten"] < t["gap"] else "和开盘价持平"
+        now_ = t["gap"] if phase == "auction" else t.get({"open10": "early", "open30": "ten", "close": "ret"}[phase])
+        since = None if now_ is None or t["gap"] is None else round(((1 + now_ / 100) / (1 + t["gap"] / 100) - 1) * 100, 1)
+        move = "" if since is None else "封住" if t.get("sealed") else f"比开盘价 {since:+.1f}%"
+        if phase == "close" and since is not None:
+            move = t["register"].replace("会登记", "已登记") + (f"，{move}" if t["register"].startswith("会登记") else "")
         tail = [t["register"] if phase == "auction" else move]
         if phase == "auction" and t["grade"]:
             tail.append(f"竞价{t['grade']}")
         if t.get("anchor"):
             tail.append(f"老龙头{t['anchor']['name']} {signed(t['anchor']['pct'])}")
-        if t.get("news"):
+        if t.get("news") and phase == "auction":
             tail.append(f"新说法核实：{t['news']}")
         lines.append(f"- {'、'.join(t['plays'])}｜{t['name']} {signed(now_)}：" + "；".join(x for x in tail if x))
     if not plays["tickets"]:
@@ -709,9 +717,14 @@ def compose_play_message(payload: dict, result: dict) -> tuple[str, str]:
         lines += [f"- {h['play']}｜{h['name']} 买入价 {h['price']:.2f}，到昨天 {signed(h['gain'])}，今天 {signed(h['pct'])}：{h['rule']}" for h in plays["holdings"]]
     mine = {t["code"] for t in plays["tickets"]}
     rest = [r for r in result["rows"] if r["code"] not in mine]
-    strong = [r["name"] for r in rest if (r["grade"] in STRONG_GRADES if phase == "auction" else r.get("result") in STRONG_RESULTS)]
+    up = lambda r, key: r.get(key) is not None and r["gap"] is not None and (r.get("sealed") or r[key] > r["gap"])
+    word, good = {
+        "auction": ("竞价偏强", lambda r: r["grade"] in STRONG_GRADES), "open10": ("封住或高于开盘价", lambda r: up(r, "early")),
+        "open30": ("偏强", lambda r: r.get("result") in STRONG_RESULTS), "close": ("收盘高于开盘价", lambda r: up({**r, "sealed": False}, "ret")),
+    }[phase]
+    strong = [r["name"] for r in rest if good(r)]
     if rest:
-        lines += ["", f"其他盯着的 {len(rest)} 只：偏强 {len(strong)} 只" + (f"（{'、'.join(strong)}）" if strong else "")]
+        lines += ["", f"其他盯着的 {len(rest)} 只：{word} {len(strong)} 只" + (f"（{'、'.join(strong)}）" if strong else "")]
     lines += ["", "板块提示只说明今天哪里可能强，不是买入理由；登记只是纸面记录，不构成买卖建议。"]
     return title, "\n".join(lines)
 
@@ -796,16 +809,16 @@ def _play_board(payload: dict, phase: str, earlier: dict, day: str, current: dat
     """按打法判断要的报价：老龙头、还拿着的票；竞价时加全市场名单，10:00 加竞价封死过的票。返回 (报价, 不能判断板块的原因)。"""
     codes = [p["anchor"]["code"] for p in payload["pool"] if p.get("anchor")] + [h["code"] for h in payload.get("holdings") or []]
     note, scan = "", list((payload.get("scan") or {}).get("codes") or {})
-    start, end = BOARD_LIVE.get(phase, ("", ""))
-    if phase in BOARD_LIVE and not (day == current.date().isoformat() and start <= current.strftime("%H%M") < end):
+    start, end = BOARD_LIVE[phase]
+    if not (day == current.date().isoformat() and start <= current.strftime("%H%M") < end):
         # 补做时的买一、现价都不是当时的，不能冒充
         return {}, "不在 9:25～9:30，拿不到竞价封单" if phase == "auction" else f"不是{PHASES[phase]}当时做的，没有当时的报价"
     if phase == "auction":
         codes += scan
-    elif phase in BOARD_LIVE:
+    else:
         groups = (((earlier.get("auction") or {}).get("plays") or {}).get("signals") or {}).get("groups") or []
         codes += [r["code"] for g in groups for r in g["rows"]]
-    if not codes or phase == "close":
+    if not codes:
         return {}, note
     board = fetch_board(codes, day)
     if phase == "auction" and scan and not note and sum(c in board for c in scan) < len(scan) * 0.8:
@@ -847,7 +860,7 @@ async def run_phase(phase: str, *, target_date: str | None = None, notify: bool 
         live = day == current.date().isoformat() and "1000" <= current.strftime("%H%M") <= "1010"
         facts = await asyncio.to_thread(fetch_breadth) if phase == "open30" and live else None
         if phase == "open10":
-            result, title, message = analyze_early(payload, quotes), PHASES[phase], ""  # 只在页面上看，没有推送文案
+            result, title, message = analyze_early(payload, quotes), PHASES[phase], ""  # 旧交接包没有打法，9:40 就没有文案
         else:
             result = analyze(payload, phase, quotes, earlier, facts)
             title, message = compose_message(payload, result)
@@ -855,8 +868,8 @@ async def run_phase(phase: str, *, target_date: str | None = None, notify: bool 
         plays = by_play(payload, phase, result["rows"], quotes, board, earlier, note)
         if plays:
             result["plays"] = plays
-            play_title, plays["message"] = compose_play_message(payload, result) if phase != "open10" else (title, "")
-            if PUSH_BY_PLAY and phase != "open10":
+            play_title, plays["message"] = compose_play_message(payload, result)
+            if PUSH_BY_PLAY or phase in PLAY_ONLY:
                 title, message = play_title, plays["message"]
         db = SessionLocal()
         try:

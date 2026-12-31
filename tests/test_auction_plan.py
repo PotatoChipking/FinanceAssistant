@@ -314,7 +314,7 @@ def test_play_flow_stores_preview_but_keeps_old_push(db, monkeypatch):
     assert "板块（新票竞价封死）" not in sent[0]
     clock["now"] = datetime(2026, 12, 22, 9, 41)
     assert asyncio.run(core.run_phase("open10"))["status"] == "ok"
-    assert len(sent) == 1  # 9:40 只在页面上看，默认要推送也不发
+    assert "补涨｜票000001 +1.0%：比开盘价 -1.0%；老龙头老龙头 -2.0%" in sent[1] and "现在还封着 2 只" in sent[1]
     early = s.query(core.AuctionSnapshot).filter_by(phase="open10").one().result
     assert [r["early"] for r in early["rows"]] == [1.0, 1.0, 1.0] and early["plays"]["signals"]["groups"][0]["still"] == 2
     clock["now"] = datetime(2026, 12, 22, 10, 1)
@@ -322,9 +322,10 @@ def test_play_flow_stores_preview_but_keeps_old_push(db, monkeypatch):
     assert set(asked[1]) == set(asked[2]) == {"000009", "000021", "000011", "000012"}  # 开盘后只复查封死过的，不再扫全市场
     second = s.query(core.AuctionSnapshot).filter_by(phase="open30").one().result["plays"]
     assert second["signals"]["groups"][0]["still"] == 2
-    monkeypatch.setattr(core, "PUSH_BY_PLAY", True)
+    assert "板块（新票竞价封死）" not in sent[2]  # 10:01 还是旧文案
     clock["now"] = datetime(2026, 12, 22, 15, 5)
     asyncio.run(core.run_phase("close"))
+    assert len(sent) == 4 and "已登记，开盘价 10.20，比开盘价 +2.0%" in sent[3] and "收盘还封着 2 只" in sent[3]  # 四个时段都发
     assert core.stats()["early"] == {"open10": {"hit": 0, "n": 3}, "open30": {"hit": 3, "n": 3}}  # 9:40 低于开盘价、收盘高于，算没看对
     assert core.stats()["plays"] == [{"play": "做高", "grade": "偏强", "n": 1, "mean": 1.96}, {"play": "补涨", "grade": "偏强", "n": 1, "mean": 1.96}]
     s.close()
@@ -360,3 +361,23 @@ def test_late_run_does_not_pretend_auction_seal(db, monkeypatch):
         assert core._play_board(play_package(), phase, {}, "2026-12-22", datetime(2026, 12, 22, *late))[0] == {} and not calls
     board, note = core._play_board(play_package(), "auction", {}, "2026-12-22", datetime(2026, 12, 22, 9, 26))
     assert "只取到 0／4" in note
+
+
+def test_old_package_early_phase_has_no_message(db, monkeypatch):
+    """旧交接包没有打法：9:40 照常存数，不发空消息；收盘用旧文案"""
+    clock = {"now": datetime(2026, 12, 22, 9, 20)}
+    monkeypatch.setattr(core, "now", lambda: clock["now"])
+    monkeypatch.setattr(core, "fetch_quotes", lambda codes, day: {c: {**quote(2.0, 3.0, 4.0), "early": 1.0, "early_price": 10.1} for c in codes})
+    sent = []
+
+    async def push(title, content):
+        sent.append(content)
+        return True, ""
+
+    monkeypatch.setattr(core, "push", push)
+    core.save_plan(json.dumps(package()), [])
+    clock["now"] = datetime(2026, 12, 22, 9, 41)
+    assert asyncio.run(core.run_phase("open10"))["status"] == "ok" and sent == []
+    clock["now"] = datetime(2026, 12, 22, 15, 5)
+    asyncio.run(core.run_phase("close"))
+    assert "逐票结果" in sent[0]

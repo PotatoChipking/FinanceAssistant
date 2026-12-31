@@ -178,7 +178,7 @@ function BoardPanel({ auction, open10, open30 }: { auction?: AuctionPlays; open1
   return (
     <section className="card p-4 space-y-2">
       <h2 className="text-[13px] font-medium text-foreground">
-        板块：新票竞价封死 <span className="font-normal text-muted-foreground">（试运行，先核对数据，不推送）</span>
+        板块：新票竞价封死 <span className="font-normal text-muted-foreground">（试运行，封单还在核对）</span>
       </h2>
       {!auction.signals ? <p className="text-[12px] text-muted-foreground">{auction.note || '没有取到全市场报价，不判断'}</p> : null}
       {auction.signals && !groups.length ? <p className="text-[12px] text-muted-foreground">今天没有新票竞价封死</p> : null}
@@ -431,7 +431,7 @@ export default function AuctionPlanPage() {
                 const s = snaps[p.key]
                 return (
                   <span key={p.key} className={s ? 'text-foreground' : 'text-muted-foreground'}>
-                    {p.label}{s ? ` 已完成${p.key === 'auction' || p.key === 'open30' ? (s.notified ? '，已推送' : '，未推送') : ''}` : ' 未开始'}
+                    {p.label}{s ? ` 已完成${s.notified ? '，已推送' : '，未推送'}` : ' 未开始'}
                   </span>
                 )
               })}
