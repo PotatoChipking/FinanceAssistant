@@ -34,6 +34,7 @@ from src.core.signals.breakout_validity import (
 from src.core.strong_b_paper import (
     CN_TZ, STRONG_B_CODE, STRONG_B_HOLDING_SESSIONS, STRONG_B_NAME, cn_sessions, holding_deadline,
 )
+from src.models.market import MARKETS, MarketCode
 from src.web.database import SessionLocal
 from src.web.models import PaperTradingPosition, StrategySignalRun
 from src.web.stock_list import get_stock_list
@@ -87,7 +88,7 @@ def expected_bar_date(now: datetime) -> str:
             return sessions[index - 1]
     except Exception as exc:  # noqa: BLE001
         logger.warning("[突破有效性] 交易日历不可用，按周一至周五推算: %s", exc)
-    while last.weekday() >= 5:
+    while not MARKETS[MarketCode.CN].is_trading_day(last):
         last -= timedelta(days=1)
     return last.isoformat()
 

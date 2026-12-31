@@ -5,6 +5,7 @@ import logging
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from src.core.auction_plan import run_phase
+from src.models.market import MARKETS, MarketCode
 
 logger = logging.getLogger(__name__)
 
@@ -17,6 +18,8 @@ class AuctionPlanScheduler:
         self.scheduler = AsyncIOScheduler(timezone=timezone)
 
     async def _job(self, phase: str, final: bool) -> None:
+        if not MARKETS[MarketCode.CN].is_trading_day():
+            return
         try:
             result = await run_phase(phase, notify=phase != "close", final=final)
             logger.log(logging.INFO if result["status"] == "ok" else logging.DEBUG, "[竞价] %s: %s", phase, result)

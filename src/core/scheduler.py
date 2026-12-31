@@ -7,7 +7,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from src.agents.base import BaseAgent, AgentContext
 from src.core.agent_runs import record_agent_run
 from src.core.log_context import log_context
-from src.models.market import MARKETS
+from src.models.market import MARKETS, MarketCode
 from src.core.schedule_parser import parse_schedule
 
 logger = logging.getLogger(__name__)
@@ -48,7 +48,7 @@ class AgentScheduler:
         trigger = parse_schedule(schedule, timezone=self.timezone)
 
         self.scheduler.add_job(
-            self._run_agent,
+            self._run_scheduled,
             trigger=trigger,
             args=[agent.name],
             id=agent.name,
@@ -59,6 +59,13 @@ class AgentScheduler:
         logger.info(f"注册 Agent: {agent.display_name} (schedule: {schedule})")
 
     # NOTE: cron/interval 解析逻辑统一放在 src/core/schedule_parser.py
+
+    async def _run_scheduled(self, agent_name: str):
+        """定时触发：A 股休市日不跑整批任务（盘前、日报）；逐只模式按每只股票所在市场自行跳过。手动触发不受限。"""
+        if self.execution_modes.get(agent_name, "batch") != "single" and not MARKETS[MarketCode.CN].is_trading_day():
+            logger.info("[调度] A 股今日休市，跳过 %s", agent_name)
+            return
+        await self._run_agent(agent_name)
 
     async def _run_agent(self, agent_name: str):
         """执行指定 Agent（动态构建 context）"""

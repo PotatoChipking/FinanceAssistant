@@ -7,6 +7,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from src.core.auction_plan import push
 from src.core.breakout_validity_scanner import coverage_alert, run_daily
+from src.models.market import MARKETS, MarketCode
 
 logger = logging.getLogger(__name__)
 
@@ -17,6 +18,10 @@ class BreakoutValidityScheduler:
         self.hour = hour
         self.minute = minute
         self._running = False
+
+    async def _scheduled_job(self) -> None:
+        if MARKETS[MarketCode.CN].is_trading_day():
+            await self._daily_job()
 
     async def _daily_job(self) -> None:
         if self._running:
@@ -48,7 +53,7 @@ class BreakoutValidityScheduler:
 
     def start(self) -> None:
         self.scheduler.add_job(
-            self._daily_job,
+            self._scheduled_job,
             "cron",
             day_of_week="mon-fri",
             hour=self.hour,

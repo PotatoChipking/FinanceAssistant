@@ -9,6 +9,7 @@ from datetime import datetime
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from src.core.sector_valuation import backfill_years, refresh_latest
+from src.models.market import MARKETS, MarketCode
 from src.web.database import SessionLocal
 from src.web.models import SectorValuationDaily
 
@@ -59,6 +60,10 @@ class SectorValuationScheduler:
         except Exception:
             logger.exception("[板块估值] 冷启动回填异常")
 
+    async def _scheduled_job(self) -> None:
+        if MARKETS[MarketCode.CN].is_trading_day():
+            await self._daily_job()
+
     async def _daily_job(self) -> None:
         if self._running:
             logger.debug("[板块估值] 上一轮仍在执行,跳过")
@@ -81,7 +86,7 @@ class SectorValuationScheduler:
 
     def start(self) -> None:
         self.scheduler.add_job(
-            self._daily_job,
+            self._scheduled_job,
             "cron",
             day_of_week="mon-fri",
             hour=self.hour,

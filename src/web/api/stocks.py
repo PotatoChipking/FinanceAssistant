@@ -118,6 +118,9 @@ def get_market_status():
             if weekday >= 5:
                 status = "closed"
                 status_text = "休市（周末）"
+            elif not market_def.is_trading_day(now.date()):
+                status = "closed"
+                status_text = "休市（节假日）"
             elif is_trading:
                 status = "trading"
                 status_text = "交易中"

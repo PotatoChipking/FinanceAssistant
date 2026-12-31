@@ -9,6 +9,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from src.core.paper_trading_engine import ENGINE
 from src.core.paper_screener import run_selected_paper_formulas
+from src.models.market import MARKETS, MarketCode
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +45,9 @@ class PaperTradingScheduler:
             self._running = False
 
     async def _premarket_job(self):
-        """盘前计划通知。"""
+        """盘前计划通知。A 股休市日不发。"""
+        if not MARKETS[MarketCode.CN].is_trading_day():
+            return
         try:
             from src.core.paper_trading_notifier import send_premarket_plan
             await send_premarket_plan()
@@ -52,7 +55,9 @@ class PaperTradingScheduler:
             logger.exception(f"[模拟盘] 盘前计划通知异常: {e}")
 
     async def _summary_job(self):
-        """日终摘要通知。"""
+        """日终摘要通知。A 股休市日不发。"""
+        if not MARKETS[MarketCode.CN].is_trading_day():
+            return
         try:
             from src.core.paper_trading_notifier import send_daily_summary
             await send_daily_summary()
@@ -61,6 +66,8 @@ class PaperTradingScheduler:
 
     async def _screener_job(self):
         """盘后刷新模拟盘明确选中的自定义选股公式。"""
+        if not MARKETS[MarketCode.CN].is_trading_day():
+            return
         try:
             result = await asyncio.to_thread(run_selected_paper_formulas)
             if result["selected"]:
