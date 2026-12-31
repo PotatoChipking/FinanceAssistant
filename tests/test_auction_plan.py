@@ -230,3 +230,105 @@ def test_front_reports_count_and_expectation_only():
     raw["main"]["expect"] = "分歧"
     text = core.compose_message(raw, core.analyze(raw, "auction", {c: quote(2) for c in ("000001", "000002")}, {}))[1]
     assert "前排 2 只里 2 只偏强以上，昨晚预期分歧" in text and "偏向" not in text
+
+
+# ---------- 按打法的判断（2026-12-31） ----------
+
+
+def board_line(code, name="票", prev=10.0, price=11.0, open_=11.0, bid=11.0, lots=100000, ask=0, limit=11.0, day="20261222"):
+    f = [""] * 60
+    f[1], f[2], f[3], f[4], f[5], f[9], f[10], f[20], f[30], f[47] = name, code, str(price), str(prev), str(open_), str(bid), str(lots), str(ask), day + "092600", str(limit)
+    return f'v_sz{code}="' + "~".join(f) + '"'
+
+
+def play_package(**kw):
+    return package(
+        pool=[item("000001", plays=["补涨"], themes=["算力"], anchor={"code": "000009", "name": "老龙头", "play": "补涨"}), item("000002", plays=["做高"], themes=["数据安全"]), item("000003")],
+        scan={"themes": ["数据安全", "算力"], "counts": [8, 3], "codes": {
+            "000011": [10000, [0], 0], "000012": [10000, [0, 1], 1], "000013": [10000, [1], 0], "000014": [10000, [1], 0]}},
+        holdings=[{"code": "000021", "name": "拿着", "play": "做高", "buy": "2026-12-18", "price": 9.0, "close": 10.0, "gain": 11.1, "rule": "今天收盘没涨停就卖"}],
+        **kw,
+    )
+
+
+BOARD = core.parse_board(";".join([
+    board_line("000011", "甲"), board_line("000012", "乙", lots=50000), board_line("000013", "没封住", ask=300), board_line("000014", "普通", price=10.2, open_=10.2, bid=10.1),
+    board_line("000009", "老龙头", price=9.8, open_=9.8), board_line("000021", "拿着", price=10.3), "v_pv_none_match=\"1\"",
+]))
+
+
+def test_new_seals_group_by_theme_and_ignore_unsealed():
+    """封死要买一在涨停价且没有卖单；一只票只写在封死最多的题材里；有两只且至少一只按原因认的才写加强"""
+    got = core.new_seals(play_package(), BOARD)
+    assert [(g["theme"], [r["name"] for r in g["rows"]], g["stronger"], g["mine"]) for g in got["groups"]] == [("数据安全", ["甲", "乙"], True, ["票000001", "票000002"])]
+    assert got["groups"][0]["rows"][0]["seal"] == 11.0 * 100000 * 100
+    assert got["groups"][0]["rows"][0]["ratio"] == 110
+    assert got["groups"][0]["also"] == [{"theme": "算力", "before": 3}]  # 乙也沾算力，昨天就有 3 只涨停
+    assert [r["name"] for r in got["loose"]] == ["没封住"]
+    only_about = {"000012": BOARD["000012"]}
+    assert core.new_seals(play_package(), only_about)["groups"][0]["stronger"] is False
+
+
+@pytest.mark.parametrize("price, want", [(11.0, "买不到"), (10.6, "不追"), (10.59, "会登记，开盘价 10.59"), (9.0, "会登记"), (None, "没取到")])
+def test_register_follows_settlement(price, want):
+    """登记结果和复盘结算同一套规则：开盘涨停买不到，高开 6% 以上不追，低开也照样登记"""
+    assert want in core.register_text(None if price is None else 0.0, price, 10.0, 10)
+
+
+def test_old_package_has_no_play_section():
+    """旧交接包照原来的走"""
+    payload = core.parse_handoff(json.dumps(package()))
+    rows = core.analyze(payload, "auction", {}, {})["rows"]
+    assert core.by_play(payload, "auction", rows, {}, {}, {}) is None
+
+
+@pytest.mark.parametrize("scan", [{"themes": ["甲"], "counts": [], "codes": {}}, {"themes": ["甲"], "counts": [1], "codes": {"x": [1, [0], 0]}}, {"themes": ["甲"], "counts": [1], "codes": {"000001": [1, [3], 0]}}])
+def test_bad_scan_rejected(scan):
+    with pytest.raises(ValueError, match="题材名单"):
+        core.parse_handoff(json.dumps({**package(), "scan": scan}))
+
+
+def test_play_flow_stores_preview_but_keeps_old_push(db, monkeypatch):
+    """竞价存下板块信号与新文案；开关没开时推送仍是旧文案；页面拿不到几千只的名单"""
+    clock = {"now": datetime(2026, 12, 22, 9, 20)}
+    monkeypatch.setattr(core, "now", lambda: clock["now"])
+    monkeypatch.setattr(core, "fetch_quotes", lambda codes, day: {c: quote(2.0, 3.0, 4.0) for c in codes})
+    asked = []
+    monkeypatch.setattr(core, "fetch_board", lambda codes, day: asked.append(list(codes)) or {c: BOARD[c] for c in codes if c in BOARD})
+    sent = []
+
+    async def push(title, content):
+        sent.append(content)
+        return True, ""
+
+    monkeypatch.setattr(core, "push", push)
+    plan = core.save_plan(json.dumps(play_package()), [])
+    assert "scan" not in plan["payload"]
+    clock["now"] = datetime(2026, 12, 22, 9, 26)
+    assert asyncio.run(core.run_phase("auction"))["status"] == "ok"
+    s = db()
+    first = s.query(core.AuctionSnapshot).one().result["plays"]
+    assert "数据安全（昨天 8 只涨停）可能加强，也沾算力（昨天 3 只）：甲 封单 1.10 亿" in first["message"]
+    assert "补涨｜票000001 +2.0%：会登记，开盘价 10.20" in first["message"] and "老龙头老龙头 -2.0%" in first["message"]
+    assert "还拿着的票" in first["message"] and "当天放弃" not in first["message"]
+    assert "板块（新票竞价封死）" not in sent[0]
+    clock["now"] = datetime(2026, 12, 22, 10, 1)
+    assert asyncio.run(core.run_phase("open30"))["status"] == "ok"
+    assert set(asked[1]) == {"000009", "000021", "000011", "000012"}  # 10:00 只复查封死过的，不再扫全市场
+    second = s.query(core.AuctionSnapshot).filter_by(phase="open30").one().result["plays"]
+    assert second["signals"]["groups"][0]["still"] == 2
+    monkeypatch.setattr(core, "PUSH_BY_PLAY", True)
+    clock["now"] = datetime(2026, 12, 22, 15, 5)
+    asyncio.run(core.run_phase("close"))
+    assert core.stats()["plays"] == [{"play": "做高", "grade": "偏强", "n": 1, "mean": 1.96}, {"play": "补涨", "grade": "偏强", "n": 1, "mean": 1.96}]
+    s.close()
+
+
+def test_late_run_does_not_pretend_auction_seal(db, monkeypatch):
+    """9:30 以后补做竞价，买一已经不是竞价封单，不判断板块"""
+    calls = []
+    monkeypatch.setattr(core, "fetch_board", lambda codes, day: calls.append(codes) or {})
+    board, note = core._play_board(play_package(), "auction", {}, "2026-12-22", datetime(2026, 12, 22, 9, 31))
+    assert "拿不到竞价封单" in note and len(calls[0]) == 2
+    board, note = core._play_board(play_package(), "auction", {}, "2026-12-22", datetime(2026, 12, 22, 9, 26))
+    assert "只取到 0／4" in note

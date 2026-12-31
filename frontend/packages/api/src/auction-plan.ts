@@ -13,6 +13,7 @@ export interface AuctionTicket {
   invalidation?: string
   band: [number, number, number] | null
   base: number | null
+  plays?: string[]
 }
 
 export interface AuctionHandoff {
@@ -41,12 +42,42 @@ export interface AuctionRow {
   ten?: number | null
   ten_ratio?: number | null
   result?: string | null
+  sealed?: boolean
   advice?: string
   ret?: number | null
   promoted?: boolean | null
 }
 
+export interface AuctionSeal {
+  code: string
+  name: string
+  gap: number
+  about: boolean
+  seal: number
+  ratio: number | null
+}
+
+/** 按打法的判断：新票竞价封死的板块、登记的票、还拿着的票 */
+export interface AuctionPlays {
+  note?: string
+  message: string
+  signals?: {
+    groups: Array<{ theme: string; before: number; rows: AuctionSeal[]; stronger: boolean; mine: string[]; still?: number; also?: Array<{ theme: string; before: number }> }>
+    loose?: Array<{ code: string; name: string }>
+  } | null
+  tickets: Array<{
+    code: string
+    name: string
+    plays: string[]
+    news?: string | null
+    register: string
+    anchor?: { name: string; pct: number }
+  }>
+  holdings: Array<{ code: string; name: string; play: string; buy: string; price: number; gain: number; pct: number | null; rule: string }>
+}
+
 export interface AuctionResult {
+  plays?: AuctionPlays
   rows: AuctionRow[]
   missing: string[]
   main: { name: string | null; strong: number; total: number; before?: number; view?: string }
@@ -86,6 +117,7 @@ export interface AuctionStats {
   grades: AuctionStatRow[]
   results: AuctionStatRow[]
   rival: Record<'auction' | 'open30', { hit: number; n: number }>
+  plays?: Array<{ play: string; grade: string; n: number; mean: number }>
 }
 
 const post = <T>(path: string, body: unknown, timeoutMs?: number) =>

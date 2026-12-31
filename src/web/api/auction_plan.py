@@ -12,7 +12,7 @@ router = APIRouter()
 
 
 class HandoffBody(BaseModel):
-    text: str = Field(max_length=200_000)
+    text: str = Field(max_length=400_000)
     remove_codes: list[str] = []
 
 
@@ -44,7 +44,7 @@ def get_stats() -> dict:
 def preview(body: HandoffBody) -> dict:
     """只解析校验，不保存。"""
     try:
-        return core.parse_handoff(body.text)
+        return core.public_payload(core.parse_handoff(body.text))
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 

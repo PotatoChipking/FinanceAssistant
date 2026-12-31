@@ -29,6 +29,10 @@ SHANGHAI = ZoneInfo("Asia/Shanghai")
 SCHEMA = "panwatch-handoff/1"
 MAX_POOL = 15
 MINUTE_URL = "https://web.ifzq.gtimg.cn/appstock/app/minute/query"
+BOARD_URL = "https://qt.gtimg.cn/q="
+BOARD_BATCH = 80
+CHASE = 6.0  # 高开 6% 以上记"不追"，与复盘结算一致
+PUSH_BY_PLAY = False  # 按打法的新推送：先只存不发，核对过竞价封单再打开（2026-12-31 用户定）
 PHASES = {"auction": "9:26 竞价", "open30": "10:01 早盘", "close": "收盘结算"}
 READY_AT = {"auction": "0925", "open30": "1000", "close": "1500"}
 IDENTITIES = ("可试错", "风向标", "只观察")
@@ -114,8 +118,25 @@ def parse_handoff(text: str) -> dict:
             _number(w.get("value"), f"剧本「{scenario.get('name')}」阈值")
     raw["rivals"] = raw.get("rivals") or []
     raw["scenarios"] = raw.get("scenarios") or []
+    _check_extras(raw)
     main["front"] = [c for c in main.get("front") or [] if c in seen]
     return raw
+
+
+def _check_extras(raw: dict) -> None:
+    """按打法的补充项（2026-12-31 起）：题材名单、还拿着的票。旧交接包没有，照常可用。"""
+    scan = raw.get("scan")
+    if scan is not None:
+        themes, codes = scan.get("themes"), scan.get("codes")
+        if not isinstance(themes, list) or not isinstance(codes, dict) or len(scan.get("counts") or []) != len(themes):
+            raise ValueError("交接包的题材名单不完整")
+        for code, value in codes.items():
+            if not re.fullmatch(r"\d{6}", code) or len(value) != 3 or any(not 0 <= i < len(themes) for i in value[1]):
+                raise ValueError(f"题材名单里 {code} 的内容不对")
+    raw["holdings"] = raw.get("holdings") or []
+    codes = [h.get("code") for h in raw["holdings"]] + [p["anchor"].get("code") for p in raw["pool"] if p.get("anchor")]
+    if any(not re.fullmatch(r"\d{6}", str(c or "")) for c in codes):
+        raise ValueError("还拿着的票或老龙头的代码不对")
 
 
 def remove_codes(payload: dict, codes: list[str]) -> dict:
@@ -189,6 +210,46 @@ def fetch_quotes(codes: list[str], target_date: str) -> dict[str, dict]:
 
     with httpx.Client(timeout=8) as client, ThreadPoolExecutor(4) as executor:
         return {code: q for code, q in executor.map(one, dict.fromkeys(codes)) if q}
+
+
+def parse_board(text: str) -> dict[str, dict]:
+    """腾讯批量报价 → 现价、开盘、涨停价、买一和卖一。成交量单位为手。"""
+    out = {}
+    for line in text.split(";"):
+        f = line.split('"')[1].split("~") if line.count('"') >= 2 else []
+        if len(f) < 49 or not f[4] or float(f[4]) <= 0:
+            continue
+        number = lambda i: float(f[i] or 0)
+        out[f[2]] = {
+            "name": f[1], "date": f[30][:8], "prev_close": number(4), "price": number(3), "open": number(5),
+            "bid": number(9), "bid_amount": number(9) * number(10) * 100, "ask_lots": number(20), "limit_up": number(47),
+        }
+    return out
+
+
+def fetch_board(codes: list[str], target_date: str) -> dict[str, dict]:
+    """批量取报价；一批失败只缺这一批。日期不是当天的（停牌或接口没更新）不要。"""
+    codes = list(dict.fromkeys(codes))
+    batches = [codes[i:i + BOARD_BATCH] for i in range(0, len(codes), BOARD_BATCH)]
+
+    def one(batch: list[str]) -> dict[str, dict]:
+        for attempt in range(2):
+            try:
+                resp = client.get(BOARD_URL + ",".join(map(symbol_of, batch)))
+                resp.raise_for_status()
+                return parse_board(resp.content.decode("gbk", "ignore"))
+            except Exception as exc:  # noqa: BLE001 - 单批失败不影响其他票
+                if attempt:
+                    logger.warning("[竞价] 批量报价失败 %s…: %s", batch[0], exc)
+                else:
+                    time.sleep(0.3)
+        return {}
+
+    out: dict[str, dict] = {}
+    with httpx.Client(timeout=8) as client, ThreadPoolExecutor(4) as executor:
+        for part in executor.map(one, batches):
+            out.update(part)
+    return {c: q for c, q in out.items() if q["date"] == target_date.replace("-", "")}
 
 
 def fetch_breadth() -> dict | None:
@@ -347,6 +408,92 @@ def match_scenarios(scenarios: list[dict], facts: dict | None) -> dict:
     return {"landed": None, "note": "条件含收盘才有的指标，收盘再核对" if unknown else f"上涨占比 {facts['breadth_pct']:.0f}%，不在任何剧本里"}
 
 
+def sealed_now(q: dict | None) -> bool:
+    """封死：现价就是涨停价，买一挂在涨停价上，没有卖单。"""
+    return bool(q) and q["limit_up"] > 0 and q["price"] >= q["limit_up"] - 0.001 and q["bid"] >= q["limit_up"] - 0.001 and q["bid_amount"] > 0 and not q["ask_lots"]
+
+
+def new_seals(payload: dict, board: dict[str, dict]) -> dict:
+    """昨天没涨停、今天竞价封死的新票，按题材归拢。只说明板块，不改票池和登记。"""
+    scan = payload["scan"]
+    sealed, loose = [], []
+    for code, (prev_wan, themes, about) in scan["codes"].items():
+        q = board.get(code)
+        if not q or q["open"] < q["limit_up"] - 0.001 or q["limit_up"] <= 0:
+            continue
+        row = {
+            "code": code, "name": q["name"], "gap": round((q["open"] / q["prev_close"] - 1) * 100, 1), "about": bool(about),
+            "seal": q["bid_amount"] if sealed_now(q) else None, "ratio": round(q["bid_amount"] / (prev_wan * 1e4) * 100) if prev_wan and sealed_now(q) else None,
+            "themes": [scan["themes"][i] for i in themes],
+        }
+        if row["seal"]:
+            sealed.append(row)
+        else:
+            loose.append({**row, "bid_amount": q["bid_amount"], "ask_lots": q["ask_lots"]})  # 开在涨停价但没封住，留着核对
+    counts, left, groups = dict(zip(scan["themes"], scan["counts"])), {r["code"]: r for r in sealed}, []
+    mine = [p for p in payload["pool"] if p.get("plays")]
+    while left:  # 一只票常属于几个题材：每次取封死最多的题材，票只写一次
+        by: dict[str, list[dict]] = {}
+        for r in left.values():
+            for t in r["themes"]:
+                by.setdefault(t, []).append(r)
+        name = max(by, key=lambda t: (sum(not r["about"] for r in by[t]) > 0, len(by[t]), counts[t], t))
+        rows = sorted(by[name], key=lambda r: (r["about"], -r["seal"]))
+        also = sorted({t for r in rows for t in r["themes"] if t != name and counts[t] >= 3}, key=lambda t: (-counts[t], t))
+        groups.append({
+            "theme": name, "before": counts[name], "rows": rows,
+            "also": [{"theme": t, "before": counts[t]} for t in also[:2]],  # 一只票常沾几个题材，把昨天就热的也写出来
+            "stronger": len(rows) >= 2 and not rows[0]["about"],  # 两只以上且至少一只是按涨停原因认的，才写"可能加强"
+            "mine": [p["name"] for p in mine if {name, *also[:2]} & set(p.get("themes") or [])],
+        })
+        for r in rows:
+            left.pop(r["code"])
+    groups.sort(key=lambda g: (not g["stronger"], -len(g["rows"]), -g["before"]))
+    return {"groups": groups, "loose": loose, "scanned": len(board), "total": len(scan["codes"])}
+
+
+def register_text(gap: float | None, price: float | None, prev_close: float | None, limit: float) -> str:
+    """今天会不会登记上，与复盘结算同一套规则。"""
+    if gap is None or price is None or not prev_close:
+        return "行情没取到"
+    if at_limit(price, prev_close, limit):
+        return "买不到（开盘涨停）"
+    if price / prev_close >= 1 + CHASE / 100:
+        return "不追（高开 6% 以上）"
+    return f"会登记，开盘价 {price:.2f}"
+
+
+def by_play(payload: dict, phase: str, rows: list[dict], quotes: dict, board: dict[str, dict], earlier: dict[str, dict], note: str = "") -> dict | None:
+    """五种打法的票、板块信号、还拿着的票。旧交接包没有打法时返回 None。"""
+    items = [p for p in payload["pool"] if p.get("plays")]
+    if not items and not payload.get("scan"):
+        return None
+    index = {r["code"]: r for r in rows}
+    tickets = []
+    for p in items:
+        r, q = index[p["code"]], quotes.get(p["code"]) or {}
+        a = board.get((p.get("anchor") or {}).get("code", ""))
+        t = {"code": p["code"], "name": p["name"], "plays": p["plays"], "themes": p.get("themes") or [], "news": p.get("news"), "gap": r["gap"], "grade": r["grade"],
+             "register": register_text(r["gap"], q.get("gap_price"), q.get("prev_close"), p["limit"])}
+        if a:
+            t["anchor"] = {"name": p["anchor"]["name"], "pct": round((a["price"] / a["prev_close"] - 1) * 100, 1)}
+        if phase != "auction":
+            t.update(ten=r.get("ten"), sealed=r.get("sealed"), ret=r.get("ret"))
+        tickets.append(t)
+    held = []
+    for h in payload.get("holdings") or []:
+        q = board.get(h["code"])
+        held.append({**h, "pct": round((q["price"] / q["prev_close"] - 1) * 100, 1) if q else None})
+    out = {"tickets": tickets, "holdings": held, "note": note}
+    if phase == "auction":
+        out["signals"] = new_seals(payload, board) if payload.get("scan") and not note else None
+    else:
+        before = ((earlier.get("auction") or {}).get("plays") or {}).get("signals")
+        if before:
+            out["signals"] = {"groups": [{**g, "still": sum(sealed_now(board.get(r["code"])) for r in g["rows"])} for g in before["groups"]]}
+    return out
+
+
 def analyze(payload: dict, phase: str, quotes: dict[str, dict], earlier: dict[str, dict], facts: dict | None = None) -> dict:
     """按阶段产出逐票结论与主线、对手盘概况。earlier 为此前阶段的结果。"""
     cap = payload["state"]["cap"]
@@ -483,6 +630,58 @@ def compose_message(payload: dict, result: dict) -> tuple[str, str]:
     return title, "\n".join(lines)
 
 
+def compose_play_message(payload: dict, result: dict) -> tuple[str, str]:
+    """按打法的推送：先板块，再登记的票，再还拿着的，其余收成一行。"""
+    phase, state, plays = result["phase"], payload["state"], result["plays"]
+    title = f"{PHASES[phase]}｜{payload['target_date'][5:]}"
+    lines = [f"{state['label']}｜系统仓位 {state['cap']}"]
+    signals = plays.get("signals")
+    lines += ["", "板块（新票竞价封死）："]
+    if signals is None:
+        lines.append(f"- {plays.get('note') or '没有取到全市场报价，不判断'}")
+    elif not signals["groups"]:
+        lines.append("- 今天没有新票竞价封死" if phase == "auction" else "- 竞价时没有新票封死")
+    for g in (signals or {}).get("groups", [])[:4]:
+        if phase == "auction":
+            head = "可能加强" if g["stronger"] else f"有 {len(g['rows'])} 只新票封死"
+            names = "、".join(
+                f"{r['name']}{'（约属）' if r['about'] else ''} 封单 {money(r['seal'])}" + (f"，占昨日成交 {r['ratio']}%" if r["ratio"] is not None else "") for r in g["rows"][:4]
+            )
+            also = "，也沾" + "、".join(f"{x['theme']}（昨天 {x['before']} 只）" for x in g["also"]) if g["also"] else ""
+            lines.append(f"- {g['theme']}（昨天 {g['before']} 只涨停）{head}{also}：{names}" + (f"；登记的票：{'、'.join(g['mine'])}" if g["mine"] else ""))
+        else:
+            lines.append(f"- {g['theme']}：竞价封死 {len(g['rows'])} 只，现在还封着 {g['still']} 只")
+    lines += ["", "今天登记的票："]
+    for t in plays["tickets"]:
+        now_ = t["gap"] if phase == "auction" else t.get("ten")
+        move = "" if t.get("ten") is None or t["gap"] is None else "仍封住" if t.get("sealed") else "高于开盘价" if t["ten"] > t["gap"] else "低于开盘价" if t["ten"] < t["gap"] else "和开盘价持平"
+        tail = [t["register"] if phase == "auction" else move]
+        if phase == "auction" and t["grade"]:
+            tail.append(f"竞价{t['grade']}")
+        if t.get("anchor"):
+            tail.append(f"老龙头{t['anchor']['name']} {signed(t['anchor']['pct'])}")
+        if t.get("news"):
+            tail.append(f"新说法核实：{t['news']}")
+        lines.append(f"- {'、'.join(t['plays'])}｜{t['name']} {signed(now_)}：" + "；".join(x for x in tail if x))
+    if not plays["tickets"]:
+        lines.append("- 没有")
+    if plays["holdings"]:
+        lines += ["", "还拿着的票："]
+        lines += [f"- {h['play']}｜{h['name']} 买入价 {h['price']:.2f}，到昨天 {signed(h['gain'])}，今天 {signed(h['pct'])}：{h['rule']}" for h in plays["holdings"]]
+    mine = {t["code"] for t in plays["tickets"]}
+    rest = [r for r in result["rows"] if r["code"] not in mine]
+    strong = [r["name"] for r in rest if (r["grade"] in STRONG_GRADES if phase == "auction" else r.get("result") in STRONG_RESULTS)]
+    if rest:
+        lines += ["", f"其他盯着的 {len(rest)} 只：偏强 {len(strong)} 只" + (f"（{'、'.join(strong)}）" if strong else "")]
+    lines += ["", "板块提示只说明今天哪里可能强，不是买入理由；登记只是纸面记录，不构成买卖建议。"]
+    return title, "\n".join(lines)
+
+
+def public_payload(payload: dict) -> dict:
+    """给页面用的票池：题材名单有几千只，页面用不上。"""
+    return {k: v for k, v in payload.items() if k != "scan"}
+
+
 # ---------- 存取与执行 ----------
 
 
@@ -515,7 +714,7 @@ def save_plan(text: str, drop: list[str], *, current: datetime | None = None) ->
 def serialize_plan(plan: AuctionPlan, snaps: dict[str, AuctionSnapshot]) -> dict:
     return {
         "id": plan.id, "target_date": plan.target_date, "source_date": plan.source_date, "late": bool(plan.late),
-        "locked_at": plan.locked_at.isoformat(timespec="seconds") if plan.locked_at else None, "payload": plan.payload,
+        "locked_at": plan.locked_at.isoformat(timespec="seconds") if plan.locked_at else None, "payload": public_payload(plan.payload),
         "snapshots": {
             k: {"taken_at": s.taken_at.isoformat(timespec="seconds"), "result": s.result, "message": s.message,
                 "notified": bool(s.notified), "notify_error": s.notify_error or ""}
@@ -554,6 +753,27 @@ def _complete(payload: dict, phase: str, quotes: dict) -> bool:
     return len(ready) == len(payload["pool"])
 
 
+def _play_board(payload: dict, phase: str, earlier: dict, day: str, current: datetime) -> tuple[dict, str]:
+    """按打法判断要的报价：老龙头、还拿着的票；竞价时加全市场名单，10:00 加竞价封死过的票。返回 (报价, 不能判断板块的原因)。"""
+    codes = [p["anchor"]["code"] for p in payload["pool"] if p.get("anchor")] + [h["code"] for h in payload.get("holdings") or []]
+    note, scan = "", list((payload.get("scan") or {}).get("codes") or {})
+    today = day == current.date().isoformat()
+    if phase == "auction" and scan:
+        if today and "0925" <= current.strftime("%H%M") < "0930":
+            codes += scan
+        else:
+            note = "不在 9:25～9:30，拿不到竞价封单"  # 开盘后的买一不是竞价封单，不能冒充
+    elif phase != "auction":
+        groups = (((earlier.get("auction") or {}).get("plays") or {}).get("signals") or {}).get("groups") or []
+        codes += [r["code"] for g in groups for r in g["rows"]]
+    if not codes or not today:
+        return {}, note
+    board = fetch_board(codes, day)
+    if phase == "auction" and scan and not note and sum(c in board for c in scan) < len(scan) * 0.8:
+        note = f"全市场报价只取到 {sum(c in board for c in scan)}／{len(scan)} 只，不判断板块"
+    return board, note
+
+
 _LOCK = asyncio.Lock()
 
 
@@ -588,6 +808,13 @@ async def run_phase(phase: str, *, target_date: str | None = None, notify: bool 
         facts = await asyncio.to_thread(fetch_breadth) if phase == "open30" and live else None
         result = analyze(payload, phase, quotes, earlier, facts)
         title, message = compose_message(payload, result)
+        board, note = await asyncio.to_thread(_play_board, payload, phase, earlier, day, current)
+        plays = by_play(payload, phase, result["rows"], quotes, board, earlier, note)
+        if plays:
+            result["plays"] = plays
+            play_title, plays["message"] = compose_play_message(payload, result)
+            if PUSH_BY_PLAY:
+                title, message = play_title, plays["message"]
         db = SessionLocal()
         try:
             snap = AuctionSnapshot(plan_id=plan_id, phase=phase, taken_at=current, result=result, message=message)
@@ -627,6 +854,14 @@ def stats() -> dict:
                 })
         return out
 
+    plays: dict[tuple[str, str], list[float]] = {}
+    for c in closes:  # 只算会登记上的；从开盘价算起，和登记的买入价一致
+        for t in (c.get("plays") or {}).get("tickets", []):
+            if t["register"].startswith("会登记") and t.get("ret") is not None and t["gap"] is not None:
+                value = ((1 + t["ret"] / 100) / (1 + t["gap"] / 100) - 1) * 100
+                for play in t["plays"]:
+                    plays.setdefault((play, t["grade"] or "无分档"), []).append(value)
+
     rival = {}
     for phase in ("auction", "open30"):
         hit = total = 0
@@ -642,4 +877,5 @@ def stats() -> dict:
         "grades": table("grade", ("一字", "强于预期", "偏强", "偏弱", "弱于预期")),
         "results": table("result", ("维持强", "转强", "下调", "放弃", "转弱")),
         "rival": rival,
+        "plays": [{"play": p, "grade": g, "n": len(v), "mean": round(sum(v) / len(v), 2)} for (p, g), v in sorted(plays.items())],
     }

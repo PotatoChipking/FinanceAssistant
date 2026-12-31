@@ -5,6 +5,7 @@ import {
   type AuctionHandoff,
   type AuctionPhase,
   type AuctionPlan,
+  type AuctionPlays,
   type AuctionRow,
   type AuctionStats,
 } from '@panwatch/api'
@@ -17,13 +18,16 @@ const PHASES: Array<{ key: AuctionPhase; label: string }> = [
   { key: 'close', label: '15:05 结算' },
 ]
 
-const STRONG = new Set(['一字', '强于预期', '偏强', '维持强', '转强', '晋级'])
+const STRONG = new Set(['可能加强', '一字', '强于预期', '偏强', '维持强', '转强', '晋级'])
 const WEAK = new Set(['弱于预期', '放弃', '下调', '转弱'])
 
 const pct = (v: number | null | undefined, digits = 1) => (v == null ? '--' : `${v >= 0 ? '+' : ''}${v.toFixed(digits)}%`)
 const color = (v: number | null | undefined) =>
   v == null || v === 0 ? 'text-muted-foreground' : v > 0 ? 'text-rose-500' : 'text-emerald-500'
 const boardText = (n: number | null) => (n ? (n === 1 ? '首板' : `${n}板`) : '未涨停')
+// 登记的票按开盘价买，10:00 只看比开盘价高还是低，不下"放弃"这类结论
+const sinceOpen = (r?: AuctionRow) =>
+  r?.ten == null || r.gap == null ? null : r.sealed ? '仍封住' : r.ten > r.gap ? '高于开盘价' : r.ten < r.gap ? '低于开盘价' : '和开盘价持平'
 const errorText = (e: unknown, fallback: string) => (e instanceof Error ? e.message : fallback)
 
 function Tag({ text }: { text: string | null | undefined }) {
@@ -157,6 +161,60 @@ function ImportPanel({ onSaved, onClose }: { onSaved: (p: AuctionPlan) => void; 
   )
 }
 
+function BoardPanel({ auction, open30 }: { auction?: AuctionPlays; open30?: AuctionPlays }) {
+  if (!auction) return null
+  const groups = auction.signals?.groups || []
+  const still = Object.fromEntries((open30?.signals?.groups || []).map(g => [g.theme, g.still]))
+  const loose = auction.signals?.loose || []
+  return (
+    <section className="card p-4 space-y-2">
+      <h2 className="text-[13px] font-medium text-foreground">
+        板块：新票竞价封死 <span className="font-normal text-muted-foreground">（试运行，先核对数据，不推送）</span>
+      </h2>
+      {!auction.signals ? <p className="text-[12px] text-muted-foreground">{auction.note || '没有取到全市场报价，不判断'}</p> : null}
+      {auction.signals && !groups.length ? <p className="text-[12px] text-muted-foreground">今天没有新票竞价封死</p> : null}
+      <ul className="divide-y divide-border/60">
+        {groups.map(g => (
+          <li key={g.theme} className="space-y-1 py-2 text-[13px]">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <span className="font-medium text-foreground">{g.theme}</span>
+              <span className="text-[12px] text-muted-foreground">昨天 {g.before} 只涨停{g.also?.length ? `，也沾${g.also.map(x => `${x.theme}（${x.before} 只）`).join('、')}` : ''}</span>
+              {g.stronger ? <Tag text="可能加强" /> : null}
+              {still[g.theme] != null ? <span className="text-[12px] text-muted-foreground">10:00 还封着 {still[g.theme]}／{g.rows.length} 只</span> : null}
+              {g.mine.length ? <span className="text-[12px] text-foreground">登记的票：{g.mine.join('、')}</span> : null}
+            </div>
+            <div className="text-[12px] text-muted-foreground">
+              {g.rows.map(r => `${r.name}${r.about ? '（约属）' : ''} 封单 ${(r.seal / 1e8).toFixed(2)} 亿${r.ratio != null ? `，占昨日成交 ${r.ratio}%` : ''}`).join('；')}
+            </div>
+          </li>
+        ))}
+      </ul>
+      {loose.length ? <p className="text-[12px] text-muted-foreground">开在涨停价但没封住：{loose.map(r => r.name).join('、')}</p> : null}
+      <p className="text-[12px] text-muted-foreground">只说明今天哪个板块可能强，不是买入理由。“约属”是按概念归的题材，可能不准。</p>
+    </section>
+  )
+}
+
+function HoldingPanel({ rows }: { rows: AuctionPlays['holdings'] }) {
+  if (!rows.length) return null
+  return (
+    <section className="card p-4 space-y-2">
+      <h2 className="text-[13px] font-medium text-foreground">还拿着的票 <span className="font-normal text-muted-foreground">（纸面登记）</span></h2>
+      <ul className="divide-y divide-border/60">
+        {rows.map(h => (
+          <li key={h.play + h.code} className="flex flex-wrap items-baseline gap-x-3 gap-y-1 py-2 text-[13px]">
+            <span className="font-medium text-foreground">{h.name}</span>
+            <span className="text-[12px] text-muted-foreground">{h.play}，{h.buy} 买入价 {h.price.toFixed(2)}</span>
+            <span className={`font-mono text-[12px] ${color(h.gain)}`}>到昨天 {pct(h.gain)}</span>
+            <span className={`font-mono text-[12px] ${color(h.pct)}`}>今天 {pct(h.pct)}</span>
+            <span className="text-[12px] text-foreground">{h.rule}</span>
+          </li>
+        ))}
+      </ul>
+    </section>
+  )
+}
+
 function StatsPanel({ stats }: { stats: AuctionStats }) {
   if (!stats.days) return <p className="text-[12px] text-muted-foreground">还没有结算过的交易日。收盘结算后，这里会累计每一档判断的真实结果。</p>
   const rows = [...stats.grades.map(r => ({ ...r, kind: '竞价' })), ...stats.results.map(r => ({ ...r, kind: '10:00' }))]
@@ -183,6 +241,11 @@ function StatsPanel({ stats }: { stats: AuctionStats }) {
           </tbody>
         </table>
       </div>
+      {stats.plays?.length ? (
+        <p className="text-[12px] text-foreground">
+          会登记上的票，从开盘到当天收盘：{stats.plays.map(p => `${p.play}·竞价${p.grade} ${p.n} 只 ${pct(p.mean, 2)}`).join('；')}
+        </p>
+      ) : null}
       <p className="text-[12px] text-muted-foreground">
         对手盘判断之后的强弱：竞价 {stats.rival.auction.hit}/{stats.rival.auction.n}，10:00 {stats.rival.open30.hit}/{stats.rival.open30.n}。
         共 {stats.days} 个交易日；当天 9:25 后才导入的不计。
@@ -261,6 +324,8 @@ export default function AuctionPlanPage() {
   const payload = plan?.payload
   const main = latest?.result.main
   const rival = latest?.result.rival
+  const plays = snaps.auction?.result.plays
+  const playOf = Object.fromEntries((plays?.tickets || []).map(t => [t.code, t]))
   const names = payload ? Object.fromEntries(payload.pool.map(p => [p.code, p.name])) : {}
 
   return (
@@ -316,17 +381,21 @@ export default function AuctionPlanPage() {
                   : payload.main.front.length ? `。前排：${payload.main.front.map(c => names[c] || c).join('、')}` : ''}
                 {payload.main.why ? <span className="block text-[12px] text-muted-foreground">{payload.main.why}</span> : null}
               </dd>
-              <dt className="text-muted-foreground">对手盘</dt>
-              <dd className="text-foreground">
-                {rival ? (
-                  <>
-                    {rival.main_name} <span className={`font-mono ${color(rival.main)}`}>{pct(rival.main, 2)}</span>，{rival.rival_name}{' '}
-                    <span className={`font-mono ${color(rival.rival)}`}>{pct(rival.rival, 2)}</span>，{rival.pattern}
-                    {rival.change ? `，差距${rival.change}（${rival.before?.toFixed(2)} → ${rival.spread.toFixed(2)}）` : ''}
-                  </>
-                ) : payload.rivals.map(r => r.name).join('、') || payload.rival_note || '无'}
-                <span className="block text-[12px] text-muted-foreground">只看格局，不影响下面的结论</span>
-              </dd>
+              {payload.rivals.length || rival ? (
+                <>
+                  <dt className="text-muted-foreground">对手盘</dt>
+                  <dd className="text-foreground">
+                    {rival ? (
+                      <>
+                        {rival.main_name} <span className={`font-mono ${color(rival.main)}`}>{pct(rival.main, 2)}</span>，{rival.rival_name}{' '}
+                        <span className={`font-mono ${color(rival.rival)}`}>{pct(rival.rival, 2)}</span>，{rival.pattern}
+                        {rival.change ? `，差距${rival.change}（${rival.before?.toFixed(2)} → ${rival.spread.toFixed(2)}）` : ''}
+                      </>
+                    ) : payload.rivals.map(r => r.name).join('、') || payload.rival_note || '无'}
+                    <span className="block text-[12px] text-muted-foreground">只看格局，不影响下面的结论</span>
+                  </dd>
+                </>
+              ) : null}
               {snaps.open30?.result.scenario ? (
                 <>
                   <dt className="text-muted-foreground">大盘剧本</dt>
@@ -360,6 +429,9 @@ export default function AuctionPlanPage() {
             </div>
           </section>
 
+          <BoardPanel auction={plays} open30={snaps.open30?.result.plays} />
+          <HoldingPanel rows={(snaps.open30?.result.plays || plays)?.holdings || []} />
+
           <section className="card overflow-hidden">
             <div className={`hidden border-b border-border/60 px-4 py-2 text-[11px] text-muted-foreground ${cols}`}>
               <span>票</span><span>竞价</span><span>10:00</span><span>收盘</span><span>怎么应对</span>
@@ -370,6 +442,7 @@ export default function AuctionPlanPage() {
                 const t = byCode.open30[p.code]
                 const c = byCode.close[p.code]
                 const rate = (t || a)?.rate
+                const play = playOf[p.code]
                 return (
                   <li key={p.code} className={`space-y-2 px-4 py-3 md:space-y-0 ${cols}`}>
                     <div className="min-w-0">
@@ -384,11 +457,12 @@ export default function AuctionPlanPage() {
                         label="竞价" value={a?.gap} tag={a?.grade}
                         note={a?.volume_ratio != null ? `${a.gap_amount ? `${(a.gap_amount / 1e8).toFixed(2)} 亿，` : ''}为昨日 ${a.volume_ratio}%${a.volume_level ? `，${a.volume_level}` : a.volume_note ? '（昨天成交很少，偏高）' : ''}` : p.band && !a ? `分档 ${p.band.join(' / ')}` : null}
                       />
-                      <Cell label="10:00" value={t?.ten} tag={t?.result} note={t?.ten_ratio != null ? `量为昨日 ${t.ten_ratio}%` : null} />
+                      <Cell label="10:00" value={t?.ten} tag={p.plays?.length ? sinceOpen(t) : t?.result} note={t?.ten_ratio != null ? `量为昨日 ${t.ten_ratio}%` : null} />
                       <Cell label="收盘" value={c?.ret} tag={c?.promoted ? '晋级' : null} />
                     </div>
                     <div className="min-w-0">
-                      <div className="text-[13px] text-foreground">{(t || a)?.advice || '等 9:26 竞价'}</div>
+                      <div className="text-[13px] text-foreground">{play?.register || (p.plays?.length ? '等 9:26 看登记不登记得上' : (t || a)?.advice || '等 9:26 竞价')}</div>
+                      {play?.anchor ? <div className="text-[12px] text-foreground/80">老龙头{play.anchor.name} {pct(play.anchor.pct)}</div> : null}
                       {a?.read ? <div className="text-[12px] text-foreground/80">{a.read}</div> : null}
                       <div className="text-[12px] text-muted-foreground">
                         {rate ? `同类历史晋级 ${(rate.promote * 100).toFixed(0)}%（${rate.n} 只${rate.n < 20 ? '，样本少' : ''}）` : p.base != null ? `基础晋级率 ${(p.base * 100).toFixed(0)}%` : ''}
