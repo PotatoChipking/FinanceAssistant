@@ -292,7 +292,7 @@ def test_play_flow_stores_preview_but_keeps_old_push(db, monkeypatch):
     """竞价存下板块信号与新文案；开关没开时推送仍是旧文案；页面拿不到几千只的名单"""
     clock = {"now": datetime(2026, 12, 22, 9, 20)}
     monkeypatch.setattr(core, "now", lambda: clock["now"])
-    monkeypatch.setattr(core, "fetch_quotes", lambda codes, day: {c: quote(2.0, 3.0, 4.0) for c in codes})
+    monkeypatch.setattr(core, "fetch_quotes", lambda codes, day: {c: {**quote(2.0, 3.0, 4.0), "early": 1.0, "early_price": 10.1} for c in codes})
     asked = []
     monkeypatch.setattr(core, "fetch_board", lambda codes, day: asked.append(list(codes)) or {c: BOARD[c] for c in codes if c in BOARD})
     sent = []
@@ -312,16 +312,42 @@ def test_play_flow_stores_preview_but_keeps_old_push(db, monkeypatch):
     assert "补涨｜票000001 +2.0%：会登记，开盘价 10.20" in first["message"] and "老龙头老龙头 -2.0%" in first["message"]
     assert "还拿着的票" in first["message"] and "当天放弃" not in first["message"]
     assert "板块（新票竞价封死）" not in sent[0]
+    clock["now"] = datetime(2026, 12, 22, 9, 41)
+    assert asyncio.run(core.run_phase("open10"))["status"] == "ok"
+    assert len(sent) == 1  # 9:40 只在页面上看，默认要推送也不发
+    early = s.query(core.AuctionSnapshot).filter_by(phase="open10").one().result
+    assert [r["early"] for r in early["rows"]] == [1.0, 1.0, 1.0] and early["plays"]["signals"]["groups"][0]["still"] == 2
     clock["now"] = datetime(2026, 12, 22, 10, 1)
     assert asyncio.run(core.run_phase("open30"))["status"] == "ok"
-    assert set(asked[1]) == {"000009", "000021", "000011", "000012"}  # 10:00 只复查封死过的，不再扫全市场
+    assert set(asked[1]) == set(asked[2]) == {"000009", "000021", "000011", "000012"}  # 开盘后只复查封死过的，不再扫全市场
     second = s.query(core.AuctionSnapshot).filter_by(phase="open30").one().result["plays"]
     assert second["signals"]["groups"][0]["still"] == 2
     monkeypatch.setattr(core, "PUSH_BY_PLAY", True)
     clock["now"] = datetime(2026, 12, 22, 15, 5)
     asyncio.run(core.run_phase("close"))
+    assert core.stats()["early"] == {"open10": {"hit": 0, "n": 3}, "open30": {"hit": 3, "n": 3}}  # 9:40 低于开盘价、收盘高于，算没看对
     assert core.stats()["plays"] == [{"play": "做高", "grade": "偏强", "n": 1, "mean": 1.96}, {"play": "补涨", "grade": "偏强", "n": 1, "mean": 1.96}]
     s.close()
+
+
+def test_early_view_only_compares_with_open():
+    """9:40 只写比开盘价高低和封没封住，不给强弱结论"""
+    q = {"000001": {**quote(2.0), "early": 10.0, "early_price": 11.0}, "000002": {**quote(2.0), "early": 1.0, "early_price": 10.1}}
+    got = core.analyze_early(play_package(), q)
+    assert [(r["early"], r["sealed"]) for r in got["rows"]] == [(10.0, True), (1.0, False), (None, None)]
+    assert got["missing"] == ["票000003"] and all("advice" not in r and "result" not in r for r in got["rows"])
+
+
+def test_missing_minute_quotes_filled_from_board(monkeypatch):
+    """分时接口被限流时用批量报价补当时的价格；补做时不补"""
+    asked = []
+    monkeypatch.setattr(core, "fetch_board", lambda codes, day: asked.append(codes) or {c: BOARD[c] for c in codes if c in BOARD})
+    have = {"000001": quote(1.0)}
+    got = core.fill_quotes(have, ["000001", "000014"], "open10", "2026-12-22", datetime(2026, 12, 22, 9, 41))
+    assert asked == [["000014"]] and got["000001"] is have["000001"]
+    assert (got["000014"]["gap"], got["000014"]["early"], got["000014"]["ten"], got["000014"]["last"]) == (2.0, 2.0, None, None)
+    assert core.fill_quotes(have, ["000014"], "open10", "2026-12-22", datetime(2026, 12, 22, 11, 0)) is have
+    assert core.fill_quotes({}, ["000014"], "close", "2026-12-22", datetime(2026, 12, 22, 15, 5))["000014"]["last"] == 2.0
 
 
 def test_late_run_does_not_pretend_auction_seal(db, monkeypatch):
@@ -329,6 +355,8 @@ def test_late_run_does_not_pretend_auction_seal(db, monkeypatch):
     calls = []
     monkeypatch.setattr(core, "fetch_board", lambda codes, day: calls.append(codes) or {})
     board, note = core._play_board(play_package(), "auction", {}, "2026-12-22", datetime(2026, 12, 22, 9, 31))
-    assert "拿不到竞价封单" in note and len(calls[0]) == 2
+    assert board == {} and "拿不到竞价封单" in note and not calls
+    for phase, late in (("open10", (9, 55)), ("open30", (14, 0))):  # 早盘补做同样不拿现在的报价冒充当时的
+        assert core._play_board(play_package(), phase, {}, "2026-12-22", datetime(2026, 12, 22, *late))[0] == {} and not calls
     board, note = core._play_board(play_package(), "auction", {}, "2026-12-22", datetime(2026, 12, 22, 9, 26))
     assert "只取到 0／4" in note

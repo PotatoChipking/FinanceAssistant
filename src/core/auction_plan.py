@@ -30,11 +30,12 @@ SCHEMA = "panwatch-handoff/1"
 MAX_POOL = 15
 MINUTE_URL = "https://web.ifzq.gtimg.cn/appstock/app/minute/query"
 BOARD_URL = "https://qt.gtimg.cn/q="
-BOARD_BATCH = 80
+BOARD_BATCH = 800  # 一次多取，少发请求：全市场只要 6 次，免得被腾讯限流
 CHASE = 6.0  # 高开 6% 以上记"不追"，与复盘结算一致
+BOARD_LIVE = {"auction": ("0925", "0930"), "open10": ("0940", "0950"), "open30": ("1000", "1011")}  # 报价只在这段时间里算当时的
 PUSH_BY_PLAY = False  # 按打法的新推送：先只存不发，核对过竞价封单再打开（2026-12-31 用户定）
-PHASES = {"auction": "9:26 竞价", "open30": "10:01 早盘", "close": "收盘结算"}
-READY_AT = {"auction": "0925", "open30": "1000", "close": "1500"}
+PHASES = {"auction": "9:26 竞价", "open10": "9:40 早盘", "open30": "10:01 早盘", "close": "收盘结算"}
+READY_AT = {"auction": "0925", "open10": "0940", "open30": "1000", "close": "1500"}
 IDENTITIES = ("可试错", "风向标", "只观察")
 THIN_AMOUNT = 1e8  # 昨日零开板且成交不到 1 亿：竞价量占比没有可比性
 STRONG_GRADES = ("一字", "强于预期", "偏强")
@@ -173,7 +174,7 @@ def parse_minute(payload: dict, symbol: str) -> dict:
     if prev_close <= 0:
         raise ValueError("昨收无效")
     pct = lambda price: round((price / prev_close - 1) * 100, 2)
-    first, ten = rows.get("0930"), rows.get("1000")
+    first, early, ten = rows.get("0930"), rows.get("0940"), rows.get("1000")
     last_key = max(rows) if rows else None
     return {
         "date": stamp[:8],
@@ -182,6 +183,8 @@ def parse_minute(payload: dict, symbol: str) -> dict:
         "gap": pct(opened) if opened > 0 else None,
         "gap_price": opened if opened > 0 else None,
         "gap_amount": first[1] if first else float(quote[37]) * 10_000 if "0925" <= stamp[8:12] < "0930" else None,
+        "early": pct(early[0]) if early else None,
+        "early_price": early[0] if early else None,
         "ten": pct(ten[0]) if ten else None,
         "ten_price": ten[0] if ten else None,
         "ten_amount": ten[1] if ten else None,
@@ -223,6 +226,7 @@ def parse_board(text: str) -> dict[str, dict]:
         out[f[2]] = {
             "name": f[1], "date": f[30][:8], "prev_close": number(4), "price": number(3), "open": number(5),
             "bid": number(9), "bid_amount": number(9) * number(10) * 100, "ask_lots": number(20), "limit_up": number(47),
+            "clock": f[30][8:12], "amount": number(37) * 1e4,
         }
     return out
 
@@ -246,10 +250,30 @@ def fetch_board(codes: list[str], target_date: str) -> dict[str, dict]:
         return {}
 
     out: dict[str, dict] = {}
-    with httpx.Client(timeout=8) as client, ThreadPoolExecutor(4) as executor:
-        for part in executor.map(one, batches):
-            out.update(part)
+    with httpx.Client(timeout=8) as client:
+        for batch in batches:
+            out.update(one(batch))
     return {c: q for c, q in out.items() if q["date"] == target_date.replace("-", "")}
+
+
+def fill_quotes(quotes: dict[str, dict], codes: list[str], phase: str, day: str, current: datetime) -> dict[str, dict]:
+    """分时接口取不到的票，用批量报价补当时的价格；不是当时就不补。"""
+    start, end = BOARD_LIVE.get(phase, ("1500", "2359"))
+    missing = [c for c in codes if c not in quotes]
+    if not missing or day != current.date().isoformat() or not start <= current.strftime("%H%M") < end:
+        return quotes
+    out = dict(quotes)
+    for code, q in fetch_board(missing, day).items():
+        if q["open"] <= 0 or q["price"] <= 0:
+            continue
+        pct = lambda price: round((price / q["prev_close"] - 1) * 100, 2)
+        row = {"date": q["date"], "clock": q["clock"], "prev_close": q["prev_close"], "gap": pct(q["open"]), "gap_price": q["open"],
+               "gap_amount": q["amount"] if phase == "auction" else None}
+        for key, at in (("early", "open10"), ("ten", "open30"), ("last", "close")):
+            row[key], row[f"{key}_price"] = (pct(q["price"]), q["price"]) if phase == at else (None, None)
+        row["ten_amount"] = q["amount"] if phase == "open30" else None
+        out[code] = row
+    return out
 
 
 def fetch_breadth() -> dict | None:
@@ -477,7 +501,9 @@ def by_play(payload: dict, phase: str, rows: list[dict], quotes: dict, board: di
              "register": register_text(r["gap"], q.get("gap_price"), q.get("prev_close"), p["limit"])}
         if a:
             t["anchor"] = {"name": p["anchor"]["name"], "pct": round((a["price"] / a["prev_close"] - 1) * 100, 1)}
-        if phase != "auction":
+        if phase == "open10":
+            t.update(early=r.get("early"), sealed=r.get("sealed"))
+        elif phase != "auction":
             t.update(ten=r.get("ten"), sealed=r.get("sealed"), ret=r.get("ret"))
         tickets.append(t)
     held = []
@@ -489,7 +515,7 @@ def by_play(payload: dict, phase: str, rows: list[dict], quotes: dict, board: di
         out["signals"] = new_seals(payload, board) if payload.get("scan") and not note else None
     else:
         before = ((earlier.get("auction") or {}).get("plays") or {}).get("signals")
-        if before:
+        if before and not note:
             out["signals"] = {"groups": [{**g, "still": sum(sealed_now(board.get(r["code"])) for r in g["rows"])} for g in before["groups"]]}
     return out
 
@@ -630,6 +656,19 @@ def compose_message(payload: dict, result: dict) -> tuple[str, str]:
     return title, "\n".join(lines)
 
 
+def analyze_early(payload: dict, quotes: dict[str, dict]) -> dict:
+    """9:40：只看比开盘价高还是低、封没封住，不下结论（2026 年抽样：和收盘方向一致 75%，10:00 为 79%）。"""
+    rows = []
+    for item in payload["pool"]:
+        q = quotes.get(item["code"]) or {}
+        gap, early = q.get("gap"), q.get("early")
+        rows.append({
+            "code": item["code"], "name": item["name"], "gap": gap, "grade": grade(gap, item.get("band"), item["limit"]), "early": early,
+            "sealed": at_limit(q.get("early_price"), q["prev_close"], item["limit"]) if early is not None else None,
+        })
+    return {"phase": "open10", "rows": rows, "missing": [r["name"] for r in rows if r["early"] is None]}
+
+
 def compose_play_message(payload: dict, result: dict) -> tuple[str, str]:
     """按打法的推送：先板块，再登记的票，再还拿着的，其余收成一行。"""
     phase, state, plays = result["phase"], payload["state"], result["plays"]
@@ -746,7 +785,7 @@ def quote_codes(payload: dict) -> list[str]:
 
 
 def _complete(payload: dict, phase: str, quotes: dict) -> bool:
-    key = {"auction": "gap", "open30": "ten", "close": "last"}[phase]
+    key = {"auction": "gap", "open10": "early", "open30": "ten", "close": "last"}[phase]
     ready = [p for p in payload["pool"] if (quotes.get(p["code"]) or {}).get(key) is not None]
     if phase == "close":
         ready = [p for p in ready if (quotes[p["code"]]["clock"] or "") >= "1500"]
@@ -757,16 +796,16 @@ def _play_board(payload: dict, phase: str, earlier: dict, day: str, current: dat
     """按打法判断要的报价：老龙头、还拿着的票；竞价时加全市场名单，10:00 加竞价封死过的票。返回 (报价, 不能判断板块的原因)。"""
     codes = [p["anchor"]["code"] for p in payload["pool"] if p.get("anchor")] + [h["code"] for h in payload.get("holdings") or []]
     note, scan = "", list((payload.get("scan") or {}).get("codes") or {})
-    today = day == current.date().isoformat()
-    if phase == "auction" and scan:
-        if today and "0925" <= current.strftime("%H%M") < "0930":
-            codes += scan
-        else:
-            note = "不在 9:25～9:30，拿不到竞价封单"  # 开盘后的买一不是竞价封单，不能冒充
-    elif phase != "auction":
+    start, end = BOARD_LIVE.get(phase, ("", ""))
+    if phase in BOARD_LIVE and not (day == current.date().isoformat() and start <= current.strftime("%H%M") < end):
+        # 补做时的买一、现价都不是当时的，不能冒充
+        return {}, "不在 9:25～9:30，拿不到竞价封单" if phase == "auction" else f"不是{PHASES[phase]}当时做的，没有当时的报价"
+    if phase == "auction":
+        codes += scan
+    elif phase in BOARD_LIVE:
         groups = (((earlier.get("auction") or {}).get("plays") or {}).get("signals") or {}).get("groups") or []
         codes += [r["code"] for g in groups for r in g["rows"]]
-    if not codes or not today:
+    if not codes or phase == "close":
         return {}, note
     board = fetch_board(codes, day)
     if phase == "auction" and scan and not note and sum(c in board for c in scan) < len(scan) * 0.8:
@@ -799,6 +838,7 @@ async def run_phase(phase: str, *, target_date: str | None = None, notify: bool 
         finally:
             db.close()
         quotes = await asyncio.to_thread(fetch_quotes, quote_codes(payload), day)
+        quotes = await asyncio.to_thread(fill_quotes, quotes, quote_codes(payload), phase, day, current)
         if not _complete(payload, phase, quotes) and not final:
             return {"status": "waiting", "note": "行情还不齐，稍后重试"}
         if not any(quotes.get(p["code"]) for p in payload["pool"]):
@@ -806,21 +846,24 @@ async def run_phase(phase: str, *, target_date: str | None = None, notify: bool 
         # 全市场家数是实时口径，只在 10:00 附近取，补跑时不拿晚些时候的数据冒充
         live = day == current.date().isoformat() and "1000" <= current.strftime("%H%M") <= "1010"
         facts = await asyncio.to_thread(fetch_breadth) if phase == "open30" and live else None
-        result = analyze(payload, phase, quotes, earlier, facts)
-        title, message = compose_message(payload, result)
+        if phase == "open10":
+            result, title, message = analyze_early(payload, quotes), PHASES[phase], ""  # 只在页面上看，没有推送文案
+        else:
+            result = analyze(payload, phase, quotes, earlier, facts)
+            title, message = compose_message(payload, result)
         board, note = await asyncio.to_thread(_play_board, payload, phase, earlier, day, current)
         plays = by_play(payload, phase, result["rows"], quotes, board, earlier, note)
         if plays:
             result["plays"] = plays
-            play_title, plays["message"] = compose_play_message(payload, result)
-            if PUSH_BY_PLAY:
+            play_title, plays["message"] = compose_play_message(payload, result) if phase != "open10" else (title, "")
+            if PUSH_BY_PLAY and phase != "open10":
                 title, message = play_title, plays["message"]
         db = SessionLocal()
         try:
             snap = AuctionSnapshot(plan_id=plan_id, phase=phase, taken_at=current, result=result, message=message)
             db.add(snap)
             db.commit()
-            if notify:
+            if notify and message:
                 ok, error = await push(title, message)
                 snap.notified, snap.notify_error = ok, error
                 db.commit()
@@ -872,7 +915,19 @@ def stats() -> dict:
                 total += 1
                 hit += (before["spread"] > 0) == (after["spread"] - before["spread"] > 0)
         rival[phase] = {"hit": hit, "n": total}
+    early = {}
+    for phase, key in (("open10", "early"), ("open30", "ten")):  # 当时比开盘价高还是低，和收盘一不一致
+        hit = total = 0
+        for plan_id in plans:
+            end = {r["code"]: r for r in (others.get((plan_id, "close")) or {}).get("rows", [])}
+            for r in (others.get((plan_id, phase)) or {}).get("rows", []):
+                last = (end.get(r["code"]) or {}).get("ret")
+                if r.get(key) is not None and r.get("gap") is not None and last is not None:
+                    total += 1
+                    hit += (r[key] > r["gap"]) == (last > r["gap"])
+        early[phase] = {"hit": hit, "n": total}
     return {
+        "early": early,
         "days": len(closes),
         "grades": table("grade", ("一字", "强于预期", "偏强", "偏弱", "弱于预期")),
         "results": table("result", ("维持强", "转强", "下调", "放弃", "转弱")),

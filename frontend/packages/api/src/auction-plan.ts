@@ -1,6 +1,6 @@
 import { fetchAPI } from './client'
 
-export type AuctionPhase = 'auction' | 'open30' | 'close'
+export type AuctionPhase = 'auction' | 'open10' | 'open30' | 'close'
 
 export interface AuctionTicket {
   code: string
@@ -39,6 +39,7 @@ export interface AuctionRow {
   gap_amount?: number | null
   read?: string
   rate: { promote: number; n: number } | null
+  early?: number | null
   ten?: number | null
   ten_ratio?: number | null
   result?: string | null
@@ -80,8 +81,8 @@ export interface AuctionResult {
   plays?: AuctionPlays
   rows: AuctionRow[]
   missing: string[]
-  main: { name: string | null; strong: number; total: number; before?: number; view?: string }
-  rival: { main_name: string; rival_name: string; main: number; rival: number; spread: number; pattern: string; before?: number; change?: string } | null
+  main?: { name: string | null; strong: number; total: number; before?: number; view?: string }
+  rival?: { main_name: string; rival_name: string; main: number; rival: number; spread: number; pattern: string; before?: number; change?: string } | null
   scenario?: { landed: string | null; note: string }
 }
 
@@ -118,6 +119,7 @@ export interface AuctionStats {
   results: AuctionStatRow[]
   rival: Record<'auction' | 'open30', { hit: number; n: number }>
   plays?: Array<{ play: string; grade: string; n: number; mean: number }>
+  early?: Record<'open10' | 'open30', { hit: number; n: number }>
 }
 
 const post = <T>(path: string, body: unknown, timeoutMs?: number) =>

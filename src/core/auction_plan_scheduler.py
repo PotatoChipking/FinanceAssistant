@@ -10,7 +10,7 @@ from src.models.market import MARKETS, MarketCode
 logger = logging.getLogger(__name__)
 
 # 阶段: (时, 首个分钟, 最后一个分钟)；行情不齐就等下一分钟，最后一次有多少算多少
-SLOTS = {"auction": (9, 26, 29), "open30": (10, 1, 4), "close": (15, 5, 8)}
+SLOTS = {"auction": (9, 26, 29), "open10": (9, 41, 44), "open30": (10, 1, 4), "close": (15, 5, 8)}
 
 
 class AuctionPlanScheduler:
@@ -21,7 +21,7 @@ class AuctionPlanScheduler:
         if not MARKETS[MarketCode.CN].is_trading_day():
             return
         try:
-            result = await run_phase(phase, notify=phase != "close", final=final)
+            result = await run_phase(phase, notify=phase in ("auction", "open30"), final=final)
             logger.log(logging.INFO if result["status"] == "ok" else logging.DEBUG, "[竞价] %s: %s", phase, result)
         except Exception:
             logger.exception("[竞价] %s 执行异常", phase)
